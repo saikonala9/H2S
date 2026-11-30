@@ -18,16 +18,43 @@ import {
  *   FIREBASE_SERVICE_ACCOUNT_JSON=<raw JSON of service account key> (or GOOGLE_APPLICATION_CREDENTIALS)
  *   PORT=8080 (optional)
  */
+function extractSafeErrorInfo(err: unknown): { code: string; message: string } {
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    const rawCode = rec.code ?? rec.errorCode ?? rec.statusCode ?? rec.name;
+    const code = rawCode !== undefined && rawCode !== null && String(rawCode).trim() !== ''
+      ? String(rawCode).trim()
+      : 'unknown';
+    const rawMessage = rec.message ?? (err instanceof Error ? err.message : String(err));
+    const singleLine = String(rawMessage ?? 'Unknown error').replace(/[\r\n]+/g, ' ').trim();
+    const message = singleLine.length > 300 ? `${singleLine.slice(0, 300)}...` : singleLine;
+    return { code, message };
+  }
+  const msg = String(err ?? 'Unknown error').replace(/[\r\n]+/g, ' ').trim();
+  return { code: 'unknown', message: msg.length > 300 ? `${msg.slice(0, 300)}...` : msg };
+}
+
 function initAdmin() {
   if (getApps().length > 0) return;
   const projectId = process.env.FIREBASE_PROJECT_ID || process.env.GCLOUD_PROJECT || 'h2sapp-eb2fb';
-  const saJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (saJson && saJson.trim().startsWith('{')) {
-    initializeApp({
-      credential: cert(JSON.parse(saJson)),
-      projectId,
-    });
+  const saJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON ?? '').trim();
+  if (saJson.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(saJson);
+      initializeApp({
+        credential: cert(parsed),
+        projectId,
+      });
+      console.log(`[standaloneServer] Firebase Admin initialized (project=${projectId}, mode=service_account)`);
+    } catch (err) {
+      const info = extractSafeErrorInfo(err);
+      console.error(`[standaloneServer] operation=initAdmin code=${info.code} message=${info.message}`);
+      throw err;
+    }
   } else {
+    console.warn(
+      `[standaloneServer] operation=initAdmin mode=default_credentials project=${projectId} hasServiceAccountJson=${saJson.length > 0}`
+    );
     initializeApp({ projectId });
   }
 }
@@ -76,7 +103,9 @@ async function verifyBearerUid(req: http.IncomingMessage): Promise<string> {
   try {
     const decoded = await auth.verifyIdToken(token);
     return decoded.uid;
-  } catch {
+  } catch (err) {
+    const info = extractSafeErrorInfo(err);
+    console.error(`[standaloneServer] operation=verifyBearerUid code=${info.code} message=${info.message}`);
     throw new HandlerError(401, 'unauthenticated', 'Invalid Firebase ID token.');
   }
 }
@@ -99,13 +128,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  let operation = `POST ${path}`;
   try {
+    operation = `POST ${path} (readJsonBody)`;
     const body = await readJsonBody(req);
 
     if (path === '/ingestReading') {
       const authHeader = String(req.headers.authorization ?? '');
       const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
       const deviceToken = bearerToken || String(req.headers['x-device-token'] ?? '').trim();
+      operation = 'POST /ingestReading (handleIngestReading)';
       const result = await handleIngestReading(db, {
         headerDeviceId: typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'] : undefined,
         deviceToken,
@@ -116,16 +148,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (path === '/pairWatch') {
+      operation = 'POST /pairWatch (verifyBearerUid)';
       const uid = await verifyBearerUid(req);
       const data = typeof body.data === 'object' && body.data !== null ? (body.data as Record<string, unknown>) : body;
+      operation = 'POST /pairWatch (handlePairWatch)';
       const result = await handlePairWatch(db, uid, data);
       sendJson(res, 200, { result });
       return;
     }
 
     if (path === '/recoverWatch') {
+      operation = 'POST /recoverWatch (verifyBearerUid)';
       const uid = await verifyBearerUid(req);
       const data = typeof body.data === 'object' && body.data !== null ? (body.data as Record<string, unknown>) : body;
+      operation = 'POST /recoverWatch (handleRecoverWatch)';
       const result = await handleRecoverWatch(db, uid, data);
       sendJson(res, 200, { result });
       return;
@@ -137,6 +173,8 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, err.statusCode, { error: { status: err.errorCode, message: err.message } });
       return;
     }
+    const info = extractSafeErrorInfo(err);
+    console.error(`[standaloneServer] operation="${operation}" code=${info.code} message=${info.message}`);
     sendJson(res, 500, { error: { status: 'internal', message: 'Internal server error.' } });
   }
 });
