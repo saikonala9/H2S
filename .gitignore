@@ -1,0 +1,17 @@
+# Never commit Firebase Admin SDK / service account private keys
+*firebase-adminsdk*.json
+*serviceAccount*.json
+*.pem
+*.key
+.env
+.env.*
+
+# Build artifacts & local logs
+node_modules/
+firebase/functions/lib/
+firebase/public/
+firebase/*-debug.log
+flutter_app/build/
+flutter_app/.dart_tool/
+flutter_app/android/.gradle/
+flutter_app/android/.kotlin/

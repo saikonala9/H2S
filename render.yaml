@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: h2s-watch-backend
+    runtime: node
+    plan: free
+    rootDir: firebase/functions
+    buildCommand: npm install && npm run build
+    startCommand: npm run start:server
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: FIREBASE_PROJECT_ID
+        value: h2sapp-eb2fb
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
