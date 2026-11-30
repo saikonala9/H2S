@@ -3,7 +3,7 @@ services:
     name: h2s-watch-backend
     runtime: node
     plan: free
-    rootDir: firebase/functions
+    
     buildCommand: npm install && npm run build
     startCommand: npm run start:server
     healthCheckPath: /health
