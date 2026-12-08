@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+
 import {
   FieldValue,
   Firestore,
@@ -14,11 +15,11 @@ import {
 } from './authUtils';
 
 import {
-  computeMorningShiftSummary,
+  computeDailyShiftSummary,
   DEFAULT_CADENCE_SEC,
   getAffectedShiftDatesIst,
   getIstDateString,
-  getMorningShiftBoundsUtcMs,
+  getShiftBoundsUtcMs,
   ShiftSample
 } from './shiftMath';
 
@@ -32,12 +33,8 @@ import {
 // CONFIGURATION
 // ========================================
 
-const MIN_VALID_EPOCH_MS =
-  Date.UTC(2024, 0, 1, 0, 0, 0);
-
-const MAX_FUTURE_SKEW_MS =
-  5 * 60 * 1000;
-
+const MIN_VALID_EPOCH_MS = Date.UTC(2024, 0, 1);
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_FRESHNESS_SEC = 120;
 
 // ========================================
@@ -45,24 +42,17 @@ const DEFAULT_FRESHNESS_SEC = 120;
 // ========================================
 
 export class HandlerError extends Error {
-
   constructor(
-
     public readonly statusCode: number,
-
     public readonly errorCode:
-
       | 'unauthenticated'
       | 'invalid-argument'
       | 'not-found'
       | 'failed-precondition'
       | 'permission-denied'
       | 'conflict',
-
     message: string
-
   ) {
-
     super(message);
   }
 }
@@ -72,9 +62,7 @@ export class HandlerError extends Error {
 // ========================================
 
 interface ParsedPairingInput {
-
   deviceId: string;
-
   pairingCode: string;
 }
 
@@ -93,8 +81,8 @@ export function parsePairingInput(
 
       try {
 
-        const parsed =
-          JSON.parse(raw) as Record<string, unknown>;
+        const parsed = JSON.parse(raw)
+          as Record<string, unknown>;
 
         if (
           typeof parsed.deviceId === 'string' &&
@@ -102,12 +90,8 @@ export function parsePairingInput(
         ) {
 
           return {
-
-            deviceId:
-              parsed.deviceId.trim(),
-
-            pairingCode:
-              parsed.code.trim()
+            deviceId: parsed.deviceId.trim(),
+            pairingCode: parsed.code.trim()
           };
         }
 
@@ -128,12 +112,10 @@ export function parsePairingInput(
         const u = new URL(raw);
 
         const deviceId =
-          u.searchParams.get('deviceId')
-            ?.trim() ?? '';
+          u.searchParams.get('deviceId')?.trim() ?? '';
 
         const code =
-          u.searchParams.get('code')
-            ?.trim() ?? '';
+          u.searchParams.get('code')?.trim() ?? '';
 
         if (deviceId && code) {
 
@@ -153,21 +135,17 @@ export function parsePairingInput(
       }
     }
 
-    const colonParts = raw.split(':');
+    const parts = raw.split(':');
 
     if (
-      colonParts.length === 2 &&
-      colonParts[0].trim() &&
-      colonParts[1].trim()
+      parts.length === 2 &&
+      parts[0].trim() &&
+      parts[1].trim()
     ) {
 
       return {
-
-        deviceId:
-          colonParts[0].trim(),
-
-        pairingCode:
-          colonParts[1].trim()
+        deviceId: parts[0].trim(),
+        pairingCode: parts[1].trim()
       };
     }
 
@@ -228,7 +206,6 @@ function parseMeasuredAtMs(
       Date.parse(body.measuredAt.trim());
 
     if (!Number.isNaN(parsed)) {
-
       return parsed;
     }
   }
@@ -237,235 +214,242 @@ function parseMeasuredAtMs(
 }
 
 // ========================================
-// RECOMPUTE SHIFT AND HOURLY SUMMARIES
+// MORNING AND AFTERNOON SHIFT STORAGE
 // ========================================
 
 async function recomputeShiftAndHours(
-
   db: Firestore,
-
   assignmentId: string,
-
   istDateStr: string,
-
   cadenceSec: number
-
 ): Promise<void> {
 
-  const {
-    shiftStartMs,
-    shiftEndMs
-  } = getMorningShiftBoundsUtcMs(
-    istDateStr
+  const morning = getShiftBoundsUtcMs(
+    istDateStr,
+    'morning'
   );
 
-  const lookbackMs =
-    Math.max(1, cadenceSec) * 1000;
+  const afternoon = getShiftBoundsUtcMs(
+    istDateStr,
+    'afternoon'
+  );
 
-  const queryStart =
-    Timestamp.fromMillis(
-      shiftStartMs - lookbackMs
-    );
-
-  const queryEnd =
-    Timestamp.fromMillis(
-      shiftEndMs
-    );
-
-  const measurementsRef = db
-
+  const assignmentRef = db
     .collection('assignments')
+    .doc(assignmentId);
 
-    .doc(assignmentId)
+  const shiftRef = assignmentRef
+    .collection('shifts')
+    .doc(istDateStr);
 
-    .collection('measurements');
+  const lookbackMs =
+    Math.min(Math.max(1, cadenceSec), 3600) * 1000;
 
-  const query = measurementsRef
-
+  const query = assignmentRef
+    .collection('measurements')
     .where(
       'measuredAt',
       '>=',
-      queryStart
+      Timestamp.fromMillis(
+        morning.shiftStartMs - lookbackMs
+      )
     )
-
     .where(
       'measuredAt',
       '<',
-      queryEnd
+      Timestamp.fromMillis(
+        afternoon.shiftEndMs
+      )
     )
-
-    .orderBy(
-      'measuredAt',
-      'asc'
-    );
-
-  const shiftRef = db
-
-    .collection('assignments')
-
-    .doc(assignmentId)
-
-    .collection('shifts')
-
-    .doc(istDateStr);
+    .orderBy('measuredAt', 'asc');
 
   await db.runTransaction(async tx => {
 
+    const assignmentSnapshot =
+      await tx.get(assignmentRef);
+
+    const assignment =
+      assignmentSnapshot.data();
+
+    if (!assignment) return;
+
     const snap = await tx.get(query);
 
-    const samples: ShiftSample[] =
-      snap.docs.map(doc => {
+    const samples: ShiftSample[] = [];
 
-        const d = doc.data();
+    const effectiveFrom =
+      assignment.effectiveFrom instanceof Timestamp
+        ? assignment.effectiveFrom.toMillis()
+        : null;
 
-        const ts =
-          d.measuredAt as Timestamp;
+    const effectiveTo =
+      assignment.effectiveTo instanceof Timestamp
+        ? assignment.effectiveTo.toMillis()
+        : Number.POSITIVE_INFINITY;
 
-        return {
+    if (effectiveFrom === null) return;
 
-          readingId:
-            String(d.readingId ?? doc.id),
+    for (const doc of snap.docs) {
 
-          measuredAtMs:
-            ts.toMillis(),
+      const d = doc.data();
 
-          rawAdc:
-            Number(d.rawAdc),
+      if (!(d.measuredAt instanceof Timestamp)) {
+        continue;
+      }
 
-          cadenceSec:
+      const measuredAtMs =
+        d.measuredAt.toMillis();
 
-            typeof d.cadenceSec === 'number'
+      if (
+        measuredAtMs < effectiveFrom ||
+        measuredAtMs >= effectiveTo
+      ) {
+        continue;
+      }
 
-              ? d.cadenceSec
+      if (
+        typeof d.workerUid === 'string' &&
+        d.workerUid !== assignment.activeUid
+      ) {
+        continue;
+      }
 
-              : cadenceSec
-        };
+      if (
+        typeof d.workerId === 'string' &&
+        d.workerId !== assignment.workerId
+      ) {
+        continue;
+      }
+
+      const suppliedCadence =
+        typeof d.cadenceSec === 'number'
+          ? d.cadenceSec
+          : cadenceSec;
+
+      const safeCadence =
+        Number.isFinite(suppliedCadence) &&
+        suppliedCadence > 0
+          ? suppliedCadence
+          : DEFAULT_CADENCE_SEC;
+
+      samples.push({
+
+        readingId:
+          String(d.readingId ?? doc.id),
+
+        measuredAtMs,
+
+        rawAdc: Number(d.rawAdc),
+
+        baseline:
+          typeof d.baseline === 'number'
+            ? d.baseline
+            : undefined,
+
+        delta:
+          typeof d.delta === 'number'
+            ? d.delta
+            : undefined,
+
+        level: Number(d.level),
+
+        cadenceSec: Math.min(
+          safeCadence,
+          (effectiveTo - measuredAtMs) / 1000
+        )
       });
+    }
 
-    const summary =
-      computeMorningShiftSummary(
+    const summary = computeDailyShiftSummary(
+      istDateStr,
+      samples,
+      cadenceSec
+    );
 
-        istDateStr,
+    const now = FieldValue.serverTimestamp();
 
-        samples,
+    const peakShift =
+      summary.morning.peakAdc !== null &&
+      (
+        summary.afternoon.peakAdc === null ||
+        summary.morning.peakAdc >=
+          summary.afternoon.peakAdc
+      )
+        ? summary.morning
+        : summary.afternoon;
 
-        cadenceSec
-      );
-
-    const nowTs =
-      FieldValue.serverTimestamp();
+    // Save complete daily summary.
 
     tx.set(shiftRef, {
 
-      date: summary.date,
+      ...summary,
 
       assignmentId,
 
+      workerId:
+        assignment.workerId ?? null,
+
+      workerUid:
+        assignment.activeUid ?? null,
+
       shiftStartUtc:
         Timestamp.fromMillis(
-          summary.shiftStartMs
+          morning.shiftStartMs
         ),
 
       shiftEndUtc:
         Timestamp.fromMillis(
-          summary.shiftEndMs
+          afternoon.shiftEndMs
         ),
 
-      weightedSum:
-        summary.weightedSum,
-
-      validDurationSec:
-        summary.validDurationSec,
-
-      recordedMinutes:
-        summary.recordedMinutes,
-
-      meanAdc:
-        summary.meanAdc,
-
-      peakAdc:
-        summary.peakAdc,
-
       peakAt:
-
-        summary.peakAtMs !== null
-
+        peakShift.peakAtMs !== null
           ? Timestamp.fromMillis(
-              summary.peakAtMs
+              peakShift.peakAtMs
             )
-
           : null,
 
-      sampleCount:
-        summary.sampleCount,
-
-      hasData:
-        summary.hasData,
-
-      updatedAt: nowTs
+      updatedAt: now
     });
 
-    for (const h of summary.hours) {
+    // Save all seven working hours.
+
+    for (const hour of summary.hours) {
 
       const hourRef = shiftRef
-
         .collection('hours')
-
-        .doc(h.hourKey);
+        .doc(hour.hourKey);
 
       tx.set(hourRef, {
 
-        hourKey:
-          h.hourKey,
+        ...hour,
 
-        startHourIst:
-          h.startHourIst,
+        assignmentId,
 
-        label:
-          h.label,
+        workerId:
+          assignment.workerId ?? null,
+
+        workerUid:
+          assignment.activeUid ?? null,
 
         windowStartUtc:
           Timestamp.fromMillis(
-            h.windowStartMs
+            hour.windowStartMs
           ),
 
         windowEndUtc:
           Timestamp.fromMillis(
-            h.windowEndMs
+            hour.windowEndMs
           ),
 
-        weightedSum:
-          h.weightedSum,
-
-        validDurationSec:
-          h.validDurationSec,
-
-        recordedMinutes:
-          h.recordedMinutes,
-
-        meanAdc:
-          h.meanAdc,
-
-        peakAdc:
-          h.peakAdc,
-
         peakAt:
-
-          h.peakAtMs !== null
-
+          hour.peakAtMs !== null
             ? Timestamp.fromMillis(
-                h.peakAtMs
+                hour.peakAtMs
               )
-
             : null,
 
-        sampleCount:
-          h.sampleCount,
-
-        hasData:
-          h.hasData,
-
-        updatedAt: nowTs
+        updatedAt: now
       });
     }
   });
@@ -476,30 +460,20 @@ async function recomputeShiftAndHours(
 // ========================================
 
 async function recomputeAssignmentAlerts(
-
   db: Firestore,
-
   assignmentId: string,
-
   maxGapMs = DEFAULT_ALERT_MAX_GAP_MS
-
 ): Promise<void> {
 
-  const measurementsRef = db
-
+  const assignmentRef = db
     .collection('assignments')
+    .doc(assignmentId);
 
-    .doc(assignmentId)
+  const measurementsRef =
+    assignmentRef.collection('measurements');
 
-    .collection('measurements');
-
-  const alertsRef = db
-
-    .collection('assignments')
-
-    .doc(assignmentId)
-
-    .collection('alerts');
+  const alertsRef =
+    assignmentRef.collection('alerts');
 
   const measurementsQuery =
     measurementsRef.orderBy(
@@ -510,56 +484,125 @@ async function recomputeAssignmentAlerts(
   await db.runTransaction(async tx => {
 
     const [
+      assignmentSnapshot,
       mSnap,
       existingAlertsSnap
     ] = await Promise.all([
-
+      tx.get(assignmentRef),
       tx.get(measurementsQuery),
-
       tx.get(alertsRef)
     ]);
 
-    const samples: AlertSample[] =
-      mSnap.docs.map(doc => {
+    const assignment =
+      assignmentSnapshot.data();
 
-        const d = doc.data();
+    if (!assignment) return;
 
-        const ts =
-          d.measuredAt as Timestamp;
+    const samples: AlertSample[] = [];
 
-        return {
+    const effectiveFrom =
+      assignment.effectiveFrom instanceof Timestamp
+        ? assignment.effectiveFrom.toMillis()
+        : null;
 
-          readingId:
-            String(d.readingId ?? doc.id),
+    const effectiveTo =
+      assignment.effectiveTo instanceof Timestamp
+        ? assignment.effectiveTo.toMillis()
+        : Number.POSITIVE_INFINITY;
 
-          measuredAtMs:
-            ts.toMillis(),
+    if (effectiveFrom === null) return;
 
-          rawAdc:
-            Number(d.rawAdc),
+    const relativeReadings: Array<{
+      measuredAtMs: number;
+      delta: number | null;
+      level: number;
+    }> = [];
 
-          level:
-            Number(d.level)
-        };
+    for (const doc of mSnap.docs) {
+
+      const d = doc.data();
+
+      if (!(d.measuredAt instanceof Timestamp)) {
+        continue;
+      }
+
+      const measuredAtMs =
+        d.measuredAt.toMillis();
+
+      if (
+        measuredAtMs < effectiveFrom ||
+        measuredAtMs >= effectiveTo
+      ) {
+        continue;
+      }
+
+      if (
+        typeof d.workerUid === 'string' &&
+        d.workerUid !== assignment.activeUid
+      ) {
+        continue;
+      }
+
+      if (
+        typeof d.workerId === 'string' &&
+        d.workerId !== assignment.workerId
+      ) {
+        continue;
+      }
+
+      if (
+        typeof d.rawAdc !== 'number' ||
+        !Number.isInteger(d.rawAdc) ||
+        d.rawAdc < 0 ||
+        d.rawAdc > 4095 ||
+        typeof d.level !== 'number' ||
+        !Number.isInteger(d.level) ||
+        d.level < 0 ||
+        d.level > 3
+      ) {
+        continue;
+      }
+
+      samples.push({
+
+        readingId:
+          String(d.readingId ?? doc.id),
+
+        measuredAtMs,
+
+        rawAdc: d.rawAdc,
+
+        level: d.level
       });
 
+      const delta =
+        typeof d.baseline === 'number' &&
+        Number.isFinite(d.baseline) &&
+        d.baseline >= 0 &&
+        d.baseline <= 4095
+          ? Math.max(0, d.rawAdc - d.baseline)
+          : null;
+
+      relativeReadings.push({
+
+        measuredAtMs,
+
+        delta,
+
+        level: d.level
+      });
+    }
+
     const events =
-      buildAlertEvents(
-        samples,
-        maxGapMs
-      );
+      buildAlertEvents(samples, maxGapMs);
 
     const keepIds = new Set(
-
       events.map(e => e.alertId)
     );
 
-    for (
-      const existing of existingAlertsSnap.docs
-    ) {
+    for (const existing of existingAlertsSnap.docs) {
 
       if (!keepIds.has(existing.id)) {
-
         tx.delete(existing.ref);
       }
     }
@@ -569,55 +612,98 @@ async function recomputeAssignmentAlerts(
 
     for (const ev of events) {
 
-      tx.set(
-        alertsRef.doc(ev.alertId),
-        {
+      const matchingReadings =
+        relativeReadings.filter(r =>
 
-          alertId:
-            ev.alertId,
+          r.measuredAtMs >= ev.startedAtMs &&
 
-          assignmentId,
+          r.measuredAtMs <= ev.lastElevatedAtMs &&
 
-          startedAt:
-            Timestamp.fromMillis(
-              ev.startedAtMs
-            ),
+          r.level > 0
+        );
 
-          endedAt:
+      const deltaValues = matchingReadings
 
-            ev.endedAtMs !== null
+        .map(r => r.delta)
 
-              ? Timestamp.fromMillis(
-                  ev.endedAtMs
-                )
+        .filter(
+          (v): v is number => v !== null
+        );
 
-              : null,
+      const peakDelta =
+        deltaValues.length > 0
+          ? Math.max(...deltaValues)
+          : null;
 
-          highestLevel:
-            ev.highestLevel,
+      const triggerDelta =
+        matchingReadings[0]?.delta ?? null;
 
-          peakAdc:
-            ev.peakAdc,
+      let endedAtMs = ev.endedAtMs;
 
-          peakAt:
-            Timestamp.fromMillis(
-              ev.peakAtMs
-            ),
+      if (
+        Number.isFinite(effectiveTo) &&
+        (
+          endedAtMs === null ||
+          endedAtMs > effectiveTo
+        )
+      ) {
 
-          lastElevatedAt:
-            Timestamp.fromMillis(
-              ev.lastElevatedAtMs
-            ),
+        endedAtMs = effectiveTo;
+      }
 
-          sampleCount:
-            ev.sampleCount,
+      tx.set(alertsRef.doc(ev.alertId), {
 
-          status:
-            ev.status,
+        alertId: ev.alertId,
 
-          updatedAt: nowTs
-        }
-      );
+        assignmentId,
+
+        workerId:
+          assignment.workerId ?? null,
+
+        workerUid:
+          assignment.activeUid ?? null,
+
+        startedAt:
+          Timestamp.fromMillis(
+            ev.startedAtMs
+          ),
+
+        endedAt:
+          endedAtMs !== null
+            ? Timestamp.fromMillis(endedAtMs)
+            : null,
+
+        highestLevel:
+          ev.highestLevel,
+
+        peakAdc:
+          ev.peakAdc,
+
+        peakDelta,
+
+        triggerDelta,
+
+        peakAt:
+          Timestamp.fromMillis(
+            ev.peakAtMs
+          ),
+
+        lastElevatedAt:
+          Timestamp.fromMillis(
+            ev.lastElevatedAtMs
+          ),
+
+        sampleCount:
+          ev.sampleCount,
+
+        status:
+          endedAtMs !== null &&
+          Number.isFinite(effectiveTo)
+            ? 'closed'
+            : ev.status,
+
+        updatedAt: nowTs
+      });
     }
   });
 }
@@ -627,27 +713,28 @@ async function recomputeAssignmentAlerts(
 // ========================================
 
 export async function handlePairWatch(
-
   db: Firestore,
-
   uid: string,
-
   data: Record<string, unknown>
-
 ): Promise<{
-
   assignmentId: string;
-
   deviceId: string;
-
   recoveryCode: string;
-
 }> {
 
   const {
     deviceId,
     pairingCode
   } = parsePairingInput(data);
+
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(deviceId)) {
+
+    throw new HandlerError(
+      400,
+      'invalid-argument',
+      'Invalid device ID.'
+    );
+  }
 
   const normalizedCode =
     normalizeCode(pairingCode);
@@ -662,9 +749,7 @@ export async function handlePairWatch(
   }
 
   const deviceRef = db
-
     .collection('devices')
-
     .doc(deviceId);
 
   const recoveryCode =
@@ -676,7 +761,6 @@ export async function handlePairWatch(
     );
 
   const assignmentId =
-
     `${deviceId}_${crypto.randomUUID()
       .replace(/-/g, '')
       .slice(0, 12)}`;
@@ -712,9 +796,7 @@ export async function handlePairWatch(
 
     if (
       !verifySecretHash(
-
         normalizedCode,
-
         String(device.pairingCodeHash)
       )
     ) {
@@ -727,19 +809,14 @@ export async function handlePairWatch(
     }
 
     const prevAssignmentId =
-
       typeof device.currentAssignmentId === 'string'
-
         ? device.currentAssignmentId
-
         : null;
 
     if (prevAssignmentId) {
 
       const prevAssignmentRef = db
-
         .collection('assignments')
-
         .doc(prevAssignmentId);
 
       const prevSnap =
@@ -747,33 +824,33 @@ export async function handlePairWatch(
 
       if (prevSnap.exists) {
 
-        tx.update(
-          prevAssignmentRef,
-          {
+        if (prevSnap.data()?.workerId) {
 
-            effectiveTo:
-              FieldValue.serverTimestamp()
-          }
-        );
+          throw new HandlerError(
+            403,
+            'permission-denied',
+            'Use manager watch assignment.'
+          );
+        }
+
+        tx.update(prevAssignmentRef, {
+
+          effectiveTo:
+            FieldValue.serverTimestamp()
+        });
 
         const prevUid =
           prevSnap.data()?.activeUid;
 
         if (
-
           typeof prevUid === 'string' &&
-
           prevUid.length > 0 &&
-
           prevUid !== uid
-
         ) {
 
           tx.set(
-
             db.collection('userAssignments')
               .doc(prevUid),
-
             {
 
               revoked: true,
@@ -781,7 +858,6 @@ export async function handlePairWatch(
               revokedAt:
                 FieldValue.serverTimestamp()
             },
-
             { merge: true }
           );
         }
@@ -792,19 +868,13 @@ export async function handlePairWatch(
       FieldValue.serverTimestamp();
 
     const freshnessIntervalSec =
-
       typeof device.freshnessIntervalSec === 'number'
-
         ? device.freshnessIntervalSec
-
         : DEFAULT_FRESHNESS_SEC;
 
     const cadenceSec =
-
       typeof device.cadenceSec === 'number'
-
         ? device.cadenceSec
-
         : DEFAULT_CADENCE_SEC;
 
     tx.update(deviceRef, {
@@ -813,17 +883,14 @@ export async function handlePairWatch(
 
       pairingCodeHash: null,
 
-      currentAssignmentId:
-        assignmentId,
+      currentAssignmentId: assignmentId,
 
       pairedAt: nowTs
     });
 
     tx.set(
-
       db.collection('assignments')
         .doc(assignmentId),
-
       {
 
         assignmentId,
@@ -847,10 +914,8 @@ export async function handlePairWatch(
     );
 
     tx.set(
-
       db.collection('userAssignments')
         .doc(uid),
-
       {
 
         uid,
@@ -869,11 +934,8 @@ export async function handlePairWatch(
   });
 
   return {
-
     assignmentId,
-
     deviceId,
-
     recoveryCode
   };
 }
@@ -883,45 +945,34 @@ export async function handlePairWatch(
 // ========================================
 
 export async function handleRecoverWatch(
-
   db: Firestore,
-
   newUid: string,
-
   data: Record<string, unknown>
-
 ): Promise<{
-
   assignmentId: string;
-
   deviceId: string;
-
   recoveryCode: string;
-
 }> {
 
   const deviceId =
-
     typeof data.deviceId === 'string'
-
       ? data.deviceId.trim()
-
       : '';
 
   const recoveryCode =
-
     typeof data.recoveryCode === 'string'
-
       ? data.recoveryCode.trim()
-
       : '';
 
-  if (!deviceId || !recoveryCode) {
+  if (
+    !/^[A-Za-z0-9_-]{1,64}$/.test(deviceId) ||
+    !recoveryCode
+  ) {
 
     throw new HandlerError(
       400,
       'invalid-argument',
-      'Both deviceId and recoveryCode are required.'
+      'Valid deviceId and recoveryCode are required.'
     );
   }
 
@@ -937,9 +988,7 @@ export async function handleRecoverWatch(
     );
 
   const deviceRef = db
-
     .collection('devices')
-
     .doc(deviceId);
 
   let recoveredAssignmentId = '';
@@ -962,11 +1011,8 @@ export async function handleRecoverWatch(
       deviceSnap.data()?.currentAssignmentId;
 
     if (
-
       typeof assignmentId !== 'string' ||
-
       !assignmentId
-
     ) {
 
       throw new HandlerError(
@@ -977,9 +1023,7 @@ export async function handleRecoverWatch(
     }
 
     const assignmentRef = db
-
       .collection('assignments')
-
       .doc(assignmentId);
 
     const assignmentSnap =
@@ -1007,10 +1051,20 @@ export async function handleRecoverWatch(
     }
 
     if (
+      assignment.workerId ||
+      assignment.effectiveTo != null
+    ) {
+
+      throw new HandlerError(
+        403,
+        'permission-denied',
+        'Contact the watch manager.'
+      );
+    }
+
+    if (
       !verifySecretHash(
-
         normalizedRecovery,
-
         String(
           assignment.recoveryCodeHash ?? ''
         )
@@ -1025,11 +1079,8 @@ export async function handleRecoverWatch(
     }
 
     const oldUid =
-
       typeof assignment.activeUid === 'string'
-
         ? assignment.activeUid
-
         : null;
 
     const nowTs =
@@ -1051,26 +1102,21 @@ export async function handleRecoverWatch(
     ) {
 
       tx.set(
-
         db.collection('userAssignments')
           .doc(oldUid),
-
         {
 
           revoked: true,
 
           revokedAt: nowTs
         },
-
         { merge: true }
       );
     }
 
     tx.set(
-
       db.collection('userAssignments')
         .doc(newUid),
-
       {
 
         uid: newUid,
@@ -1104,62 +1150,42 @@ export async function handleRecoverWatch(
 }
 
 // ========================================
-// WATCH MEASUREMENT INGESTION
+// PHYSICAL WATCH MEASUREMENT INGESTION
 // ========================================
 
 export async function handleIngestReading(
-
   db: Firestore,
-
   params: {
-
     headerDeviceId?: string;
-
     deviceToken: string;
-
     body: Record<string, unknown>;
   }
-
 ): Promise<Record<string, unknown>> {
 
   const {
-
     headerDeviceId,
-
     deviceToken,
-
     body
-
   } = params;
 
-  // ======================================
-  // VALIDATE DEVICE ID
-  // ======================================
+  // Validate device identity.
 
   const bodyDeviceId =
-
     typeof body.deviceId === 'string'
-
       ? body.deviceId.trim()
-
       : '';
 
   const deviceId =
-
     headerDeviceId?.trim() ||
-
     bodyDeviceId;
 
   if (
-
     !/^[A-Za-z0-9_-]{1,64}$/.test(deviceId) ||
-
     (
       headerDeviceId?.trim() &&
       bodyDeviceId &&
       headerDeviceId.trim() !== bodyDeviceId
     )
-
   ) {
 
     throw new HandlerError(
@@ -1178,26 +1204,17 @@ export async function handleIngestReading(
     );
   }
 
-  // ======================================
-  // VALIDATE READING ID
-  // ======================================
+  // Validate reading ID.
 
   const readingId =
-
     typeof body.readingId === 'string'
-
       ? body.readingId.trim()
-
       : '';
 
   if (
-
     !/^[A-Za-z0-9_.-]{1,128}$/.test(readingId) ||
-
     readingId === '.' ||
-
     readingId === '..'
-
   ) {
 
     throw new HandlerError(
@@ -1207,42 +1224,25 @@ export async function handleIngestReading(
     );
   }
 
-  // ======================================
-  // VALIDATE SENSOR VALUES
-  // ======================================
+  // Validate actual sensor values.
 
   const rawAdc = body.rawAdc;
-
   const baseline = body.baseline;
-
   const level = body.level;
 
   if (
-
     typeof rawAdc !== 'number' ||
-
     !Number.isInteger(rawAdc) ||
-
     rawAdc < 0 ||
-
     rawAdc > 4095 ||
-
     typeof baseline !== 'number' ||
-
     !Number.isInteger(baseline) ||
-
     baseline < 0 ||
-
     baseline > 4095 ||
-
     typeof level !== 'number' ||
-
     !Number.isInteger(level) ||
-
     level < 0 ||
-
     level > 3
-
   ) {
 
     throw new HandlerError(
@@ -1266,22 +1266,16 @@ export async function handleIngestReading(
     );
   }
 
-  // ======================================
-  // VALIDATE ORIGINAL TIMESTAMP
-  // ======================================
+  // Validate measurement timestamp.
 
   const measuredAtMs =
     parseMeasuredAtMs(body);
 
   if (
-
     measuredAtMs === null ||
-
     measuredAtMs < MIN_VALID_EPOCH_MS ||
-
     measuredAtMs >
       Date.now() + MAX_FUTURE_SKEW_MS
-
   ) {
 
     throw new HandlerError(
@@ -1292,27 +1286,20 @@ export async function handleIngestReading(
   }
 
   const measuredAt =
-    Timestamp.fromMillis(
-      measuredAtMs
-    );
+    Timestamp.fromMillis(measuredAtMs);
 
   const shiftDateIst =
-    getIstDateString(
-      measuredAtMs
-    );
+    getIstDateString(measuredAtMs);
 
   const deviceRef = db
-
     .collection('devices')
-
     .doc(deviceId);
 
   // ======================================
-  // SECURE TRANSACTION
+  // SECURE MEASUREMENT TRANSACTION
   // ======================================
 
   const result = await db.runTransaction(
-
     async tx => {
 
       const device =
@@ -1327,21 +1314,15 @@ export async function handleIngestReading(
         );
       }
 
-      // Verify actual device credential
+      // Check physical watch credential.
 
       if (
-
         device.active === false ||
-
         device.tokenRevoked === true ||
-
         !verifySecretHash(
-
           deviceToken,
-
           String(device.tokenHash ?? '')
         )
-
       ) {
 
         throw new HandlerError(
@@ -1352,42 +1333,24 @@ export async function handleIngestReading(
       }
 
       const cadenceSec =
-
         typeof device.cadenceSec === 'number' &&
-
         Number.isFinite(device.cadenceSec) &&
-
         device.cadenceSec > 0
-
           ? device.cadenceSec
-
           : DEFAULT_CADENCE_SEC;
 
       const freshnessIntervalSec =
-
         typeof device.freshnessIntervalSec === 'number' &&
-
         Number.isFinite(device.freshnessIntervalSec) &&
-
         device.freshnessIntervalSec > 0
-
           ? device.freshnessIntervalSec
-
           : DEFAULT_FRESHNESS_SEC;
 
-      // ==================================
-      // FIND HISTORICAL WATCH ASSIGNMENT
-      // ==================================
+      // Find correct historical assignment.
 
       const assignments = await tx.get(
-
         db.collection('assignments')
-
-          .where(
-            'deviceId',
-            '==',
-            deviceId
-          )
+          .where('deviceId', '==', deviceId)
       );
 
       const matches =
@@ -1408,22 +1371,17 @@ export async function handleIngestReading(
             from.toMillis() <= measuredAtMs &&
 
             (
-
               to == null ||
 
               (
-
                 to instanceof Timestamp &&
-
                 measuredAtMs < to.toMillis()
               )
             )
           );
         });
 
-      // ==================================
-      // CREATE SENSOR RECORD
-      // ==================================
+      // Create actual measurement record.
 
       const record = {
 
@@ -1440,10 +1398,8 @@ export async function handleIngestReading(
 
         baseline,
 
-        delta: Math.max(
-          0,
-          rawAdc - baseline
-        ),
+        delta:
+          Math.max(0, rawAdc - baseline),
 
         level,
 
@@ -1452,18 +1408,12 @@ export async function handleIngestReading(
         cadenceSec
       };
 
-      // ==================================
-      // PRESERVE UNASSIGNED MEASUREMENTS
-      // ==================================
+      // Preserve readings without a unique assignment.
 
       if (matches.length !== 1) {
 
         const ref = deviceRef
-
-          .collection(
-            'unassignedMeasurements'
-          )
-
+          .collection('unassignedMeasurements')
           .doc(readingId);
 
         const existing =
@@ -1476,11 +1426,8 @@ export async function handleIngestReading(
             ...record,
 
             reason:
-
               matches.length === 0
-
                 ? 'no-assignment'
-
                 : 'overlapping-assignments'
           });
         }
@@ -1489,8 +1436,7 @@ export async function handleIngestReading(
 
           assignmentId: null,
 
-          duplicate:
-            existing.exists,
+          duplicate: existing.exists,
 
           cadenceSec,
 
@@ -1498,9 +1444,7 @@ export async function handleIngestReading(
         };
       }
 
-      // ==================================
-      // CORRECT WORKER ASSIGNMENT
-      // ==================================
+      // Store under the correct worker.
 
       const assignmentDoc =
         matches[0];
@@ -1513,34 +1457,23 @@ export async function handleIngestReading(
 
       const measurementRef =
         assignmentDoc.ref
-
           .collection('measurements')
-
           .doc(readingId);
 
       const liveRef =
         assignmentDoc.ref
-
           .collection('live')
-
           .doc('current');
 
       const [
-
         existing,
-
         live
-
       ] = await Promise.all([
-
         tx.get(measurementRef),
-
         tx.get(liveRef)
       ]);
 
-      // ==================================
-      // DUPLICATE PROTECTION
-      // ==================================
+      // Prevent duplicate records.
 
       if (existing.exists) {
 
@@ -1556,10 +1489,6 @@ export async function handleIngestReading(
         };
       }
 
-      // ==================================
-      // WORKER-SPECIFIC RECORD
-      // ==================================
-
       const assignedRecord = {
 
         ...record,
@@ -1567,52 +1496,37 @@ export async function handleIngestReading(
         assignmentId,
 
         workerId:
-
           typeof assignment.workerId === 'string'
-
             ? assignment.workerId
-
             : null,
 
         workerUid:
-
           typeof assignment.activeUid === 'string'
-
             ? assignment.activeUid
-
             : null
       };
 
       tx.create(
-
         measurementRef,
-
         assignedRecord
       );
 
-      // ==================================
-      // UPDATE LIVE READING SAFELY
-      // ==================================
+      // Update current reading only for
+      // the active watch assignment.
 
       const previous =
         live.data()?.measuredAt;
 
-      // Delayed historical readings must not
-      // replace the current worker's live reading.
-
       if (
-
         assignment.effectiveTo == null &&
 
         device.currentAssignmentId === assignmentId &&
 
         (
-
           !(previous instanceof Timestamp) ||
 
           measuredAtMs >= previous.toMillis()
         )
-
       ) {
 
         tx.set(liveRef, {
@@ -1636,9 +1550,7 @@ export async function handleIngestReading(
     }
   );
 
-  // ======================================
-  // UNASSIGNED DATA ACKNOWLEDGEMENT
-  // ======================================
+  // Acknowledge unassigned sensor data.
 
   if (result.assignmentId === null) {
 
@@ -1655,14 +1567,12 @@ export async function handleIngestReading(
   }
 
   // ======================================
-  // UPDATE HISTORICAL SHIFT SUMMARIES
+  // UPDATE BOTH WORKING SHIFTS
   // ======================================
 
   const affectedShiftDates =
     getAffectedShiftDatesIst(
-
       measuredAtMs,
-
       result.cadenceSec
     );
 
@@ -1700,17 +1610,14 @@ export async function handleIngestReading(
   );
 
   // ======================================
-  // SUCCESS RESPONSE TO PHYSICAL WATCH
+  // SUCCESS RESPONSE TO WATCH
   // ======================================
 
   return {
 
     status:
-
       result.duplicate
-
         ? 'duplicate'
-
         : 'ingested',
 
     readingId,
