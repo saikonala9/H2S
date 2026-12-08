@@ -1,211 +1,1013 @@
+// ========================================
+// H2S WATCH SHIFT CALCULATION ENGINE
+// ========================================
+
+export const DEFAULT_CADENCE_SEC = 60;
+
+const HOUR_MS = 3600000;
+
+const DAY_MS = 86400000;
+
+const IST_OFFSET_MS = 19800000;
+
+export type ShiftName =
+  'morning' | 'afternoon';
+
 export interface ShiftSample {
+
   readingId: string;
+
   measuredAtMs: number;
+
   rawAdc: number;
+
+  baseline?: number;
+
+  delta?: number;
+
+  level?: number;
+
   cadenceSec?: number;
 }
 
-export interface HourSummary {
-  hourKey: '08' | '09' | '10' | '11';
-  startHourIst: number;
-  label: string;
-  windowStartMs: number;
-  windowEndMs: number;
-  weightedSum: number;
-  validDurationSec: number;
-  recordedMinutes: number;
-  meanAdc: number | null;
-  peakAdc: number | null;
-  peakAtMs: number | null;
-  sampleCount: number;
-  hasData: boolean;
-}
+// ========================================
+// SHIFT CONFIGURATION
+// ========================================
 
-export interface ShiftSummary {
-  date: string; // YYYY-MM-DD in Asia/Kolkata
-  shiftStartMs: number;
-  shiftEndMs: number;
-  weightedSum: number;
-  validDurationSec: number;
-  recordedMinutes: number;
-  meanAdc: number | null;
-  peakAdc: number | null;
-  peakAtMs: number | null;
-  sampleCount: number;
-  hasData: boolean;
-  hours: HourSummary[];
-}
+export const SHIFT_CONFIG = {
 
-export const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30, India Standard Time (no DST)
-export const DEFAULT_CADENCE_SEC = 60;
+  morning: {
 
-const HOUR_SPECS: Array<{ hourKey: '08' | '09' | '10' | '11'; startHourIst: number; label: string }> = [
-  { hourKey: '08', startHourIst: 8, label: '8:00–9:00 AM' },
-  { hourKey: '09', startHourIst: 9, label: '9:00–10:00 AM' },
-  { hourKey: '10', startHourIst: 10, label: '10:00–11:00 AM' },
-  { hourKey: '11', startHourIst: 11, label: '11:00 AM–12:00 PM' },
-];
+    startHour: 8,
 
-/**
- * Returns the YYYY-MM-DD date string in Asia/Kolkata for a UTC epoch millisecond timestamp.
- */
-export function getIstDateString(utcMs: number): string {
-  const ist = new Date(utcMs + IST_OFFSET_MS);
-  const y = ist.getUTCFullYear();
-  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(ist.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
+    endHour: 12,
 
-/**
- * Returns UTC millisecond bounds [08:00:00 IST, 12:00:00 IST) for a YYYY-MM-DD IST date.
- */
-export function getMorningShiftBoundsUtcMs(istDateStr: string): { shiftStartMs: number; shiftEndMs: number } {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(istDateStr);
-  if (!match) {
-    throw new Error(`Invalid IST date string: ${istDateStr}`);
+    label: 'Morning Shift'
+  },
+
+  afternoon: {
+
+    startHour: 15,
+
+    endHour: 18,
+
+    label: 'Afternoon Shift'
   }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const shiftStartMs = Date.UTC(year, month - 1, day, 8, 0, 0, 0) - IST_OFFSET_MS;
-  const shiftEndMs = Date.UTC(year, month - 1, day, 12, 0, 0, 0) - IST_OFFSET_MS;
-  return { shiftStartMs, shiftEndMs };
+};
+
+// ========================================
+// DATE AND TIME FUNCTIONS
+// ========================================
+
+export function getIstDateString(
+  timestampMs: number
+): string {
+
+  return new Date(
+    timestampMs + IST_OFFSET_MS
+  )
+    .toISOString()
+    .slice(0, 10);
 }
 
-/**
- * Returns all IST shift dates whose morning shift [08:00, 12:00) IST overlaps a sample
- * at `measuredAtMs` given `cadenceSec`.
- */
-export function getAffectedShiftDatesIst(measuredAtMs: number, cadenceSec = DEFAULT_CADENCE_SEC): string[] {
-  const cadenceMs = Math.max(1, cadenceSec) * 1000;
-  const startDate = getIstDateString(measuredAtMs);
-  const endDate = getIstDateString(measuredAtMs + cadenceMs - 1);
-  const candidates = startDate === endDate ? [startDate] : [startDate, endDate];
+function getMidnightUtcMs(
+  date: string
+): number {
 
-  return candidates.filter((dateStr) => {
-    const { shiftStartMs, shiftEndMs } = getMorningShiftBoundsUtcMs(dateStr);
-    const intervalStart = measuredAtMs;
-    const intervalEnd = measuredAtMs + cadenceMs;
-    return intervalEnd > shiftStartMs && intervalStart < shiftEndMs;
-  });
-}
+  const ms = Date.parse(
+    date + 'T00:00:00+05:30'
+  );
 
-/**
- * Computes the morning shift (08:00–12:00 Asia/Kolkata) and its 4 hourly summaries
- * from deduplicated individual watch readings.
- */
-export function computeMorningShiftSummary(
-  istDateStr: string,
-  rawSamples: ShiftSample[],
-  defaultCadenceSec = DEFAULT_CADENCE_SEC
-): ShiftSummary {
-  const { shiftStartMs, shiftEndMs } = getMorningShiftBoundsUtcMs(istDateStr);
+  if (
 
-  const dedupedMap = new Map<string, ShiftSample>();
-  for (const s of rawSamples) {
-    if (!dedupedMap.has(s.readingId)) {
-      dedupedMap.set(s.readingId, s);
-    }
+    !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+
+    !Number.isFinite(ms) ||
+
+    getIstDateString(ms) !== date
+
+  ) {
+
+    throw new Error(
+      'Invalid IST calendar date.'
+    );
   }
-  const sorted = Array.from(dedupedMap.values()).sort((a, b) => {
-    if (a.measuredAtMs !== b.measuredAtMs) return a.measuredAtMs - b.measuredAtMs;
-    return a.readingId.localeCompare(b.readingId);
-  });
 
-  const hours: HourSummary[] = HOUR_SPECS.map((spec, idx) => {
-    const windowStartMs = shiftStartMs + idx * 3600 * 1000;
-    const windowEndMs = windowStartMs + 3600 * 1000;
-    return {
-      hourKey: spec.hourKey,
-      startHourIst: spec.startHourIst,
-      label: spec.label,
-      windowStartMs,
-      windowEndMs,
-      weightedSum: 0,
-      validDurationSec: 0,
-      recordedMinutes: 0,
-      meanAdc: null,
-      peakAdc: null,
-      peakAtMs: null,
-      sampleCount: 0,
-      hasData: false,
-    };
-  });
+  return ms;
+}
 
-  let shiftPeakAdc: number | null = null;
-  let shiftPeakAtMs: number | null = null;
-  let shiftSampleCount = 0;
+// ========================================
+// SHIFT BOUNDARIES
+// ========================================
 
-  for (let i = 0; i < sorted.length; i++) {
-    const sample = sorted[i];
-    const cadenceMs = Math.max(1, sample.cadenceSec ?? defaultCadenceSec) * 1000;
-    const nextSampleStartMs = i + 1 < sorted.length ? sorted[i + 1].measuredAtMs : Number.POSITIVE_INFINITY;
-    const intervalStartMs = sample.measuredAtMs;
-    const intervalEndMs = Math.min(sample.measuredAtMs + cadenceMs, nextSampleStartMs);
+export function getShiftBoundsUtcMs(
 
-    if (sample.measuredAtMs >= shiftStartMs && sample.measuredAtMs < shiftEndMs) {
-      shiftSampleCount += 1;
-      if (shiftPeakAdc === null || sample.rawAdc > shiftPeakAdc) {
-        shiftPeakAdc = sample.rawAdc;
-        shiftPeakAtMs = sample.measuredAtMs;
+  date: string,
+
+  shift: ShiftName
+
+) {
+
+  const midnight =
+    getMidnightUtcMs(date);
+
+  const config =
+    SHIFT_CONFIG[shift];
+
+  return {
+
+    shiftStartMs:
+
+      midnight +
+      config.startHour * HOUR_MS,
+
+    shiftEndMs:
+
+      midnight +
+      config.endHour * HOUR_MS
+  };
+}
+
+export function getMorningShiftBoundsUtcMs(
+  date: string
+) {
+
+  return getShiftBoundsUtcMs(
+    date,
+    'morning'
+  );
+}
+
+export function getAfternoonShiftBoundsUtcMs(
+  date: string
+) {
+
+  return getShiftBoundsUtcMs(
+    date,
+    'afternoon'
+  );
+}
+
+// ========================================
+// IDENTIFY SHIFT FROM TIMESTAMP
+// ========================================
+
+export function getShiftName(
+
+  measuredAtMs: number
+
+): ShiftName | 'offShift' {
+
+  const localHour = new Date(
+
+    measuredAtMs + IST_OFFSET_MS
+
+  ).getUTCHours();
+
+  if (
+
+    localHour >= 8 &&
+
+    localHour < 12
+
+  ) {
+
+    return 'morning';
+  }
+
+  if (
+
+    localHour >= 15 &&
+
+    localHour < 18
+
+  ) {
+
+    return 'afternoon';
+  }
+
+  return 'offShift';
+}
+
+// ========================================
+// IDENTIFY SUNDAY
+// ========================================
+
+export function isSundayIst(
+  date: string
+): boolean {
+
+  const midnight =
+    getMidnightUtcMs(date);
+
+  return new Date(
+
+    midnight + IST_OFFSET_MS
+
+  ).getUTCDay() === 0;
+}
+
+// ========================================
+// FIND AFFECTED CALENDAR DATES
+// ========================================
+
+export function getAffectedShiftDatesIst(
+
+  measuredAtMs: number,
+
+  cadenceSec = DEFAULT_CADENCE_SEC
+
+): string[] {
+
+  const safeCadence =
+
+    Number.isFinite(cadenceSec) &&
+
+    cadenceSec > 0
+
+      ? Math.min(cadenceSec, 3600)
+
+      : DEFAULT_CADENCE_SEC;
+
+  const firstDate =
+    getIstDateString(measuredAtMs);
+
+  const lastDate = getIstDateString(
+
+    measuredAtMs +
+    safeCadence * 1000 - 1
+  );
+
+  return Array.from(
+
+    new Set([
+      firstDate,
+      lastDate
+    ])
+  );
+}
+
+// ========================================
+// FORMAT HOURLY LABEL
+// ========================================
+
+function formatHour(hour: number): string {
+
+  const period =
+    hour >= 12 ? 'PM' : 'AM';
+
+  const displayHour =
+    hour % 12 || 12;
+
+  return `${displayHour}:00 ${period}`;
+}
+
+// ========================================
+// PREPARE VALID SENSOR SAMPLES
+// ========================================
+
+function prepareSamples(
+
+  samples: ShiftSample[]
+
+): ShiftSample[] {
+
+  const seen = new Set<string>();
+
+  return samples
+
+    .filter(sample => {
+
+      if (
+
+        !Number.isFinite(
+          sample.measuredAtMs
+        ) ||
+
+        !Number.isFinite(
+          sample.rawAdc
+        ) ||
+
+        sample.rawAdc < 0 ||
+
+        sample.rawAdc > 4095 ||
+
+        seen.has(sample.readingId)
+
+      ) {
+
+        return false;
       }
+
+      seen.add(sample.readingId);
+
+      return true;
+    })
+
+    .sort(
+
+      (a, b) =>
+
+        a.measuredAtMs -
+        b.measuredAtMs
+    );
+}
+
+// ========================================
+// CALCULATE WINDOW STATISTICS
+// ========================================
+
+function calculateWindow(
+
+  samples: ShiftSample[],
+
+  startMs: number,
+
+  endMs: number,
+
+  defaultCadenceSec: number
+
+) {
+
+  let weightedSum = 0;
+
+  let validDurationSec = 0;
+
+  let rawSum = 0;
+
+  let sampleCount = 0;
+
+  let relativeSum = 0;
+
+  let relativeSampleCount = 0;
+
+  let peakAdc: number | null = null;
+
+  let peakAtMs: number | null = null;
+
+  let peakDelta: number | null = null;
+
+  let highestLevel: number | null = null;
+
+  for (let i = 0; i < samples.length; i++) {
+
+    const sample = samples[i];
+
+    const measuredAt =
+      sample.measuredAtMs;
+
+    const suppliedCadence =
+      sample.cadenceSec ??
+      defaultCadenceSec;
+
+    const cadenceSec =
+
+      Number.isFinite(suppliedCadence) &&
+
+      suppliedCadence > 0
+
+        ? Math.min(suppliedCadence, 3600)
+
+        : DEFAULT_CADENCE_SEC;
+
+    const nextTime =
+
+      samples[i + 1]?.measuredAtMs ??
+
+      Number.POSITIVE_INFINITY;
+
+    const intervalStart = Math.max(
+
+      startMs,
+
+      measuredAt
+    );
+
+    const intervalEnd = Math.min(
+
+      endMs,
+
+      measuredAt + cadenceSec * 1000,
+
+      nextTime,
+
+      Date.now()
+    );
+
+    // Count only covered measurement time.
+
+    if (intervalEnd > intervalStart) {
+
+      const duration =
+
+        (intervalEnd - intervalStart) /
+        1000;
+
+      weightedSum +=
+
+        sample.rawAdc * duration;
+
+      validDurationSec += duration;
     }
 
-    if (intervalEndMs <= intervalStartMs) {
+    // Count samples inside the report window.
+
+    if (
+
+      measuredAt < startMs ||
+
+      measuredAt >= endMs ||
+
+      measuredAt > Date.now()
+
+    ) {
+
       continue;
     }
 
-    for (const hour of hours) {
-      if (sample.measuredAtMs >= hour.windowStartMs && sample.measuredAtMs < hour.windowEndMs) {
-        hour.sampleCount += 1;
-        if (hour.peakAdc === null || sample.rawAdc > hour.peakAdc) {
-          hour.peakAdc = sample.rawAdc;
-          hour.peakAtMs = sample.measuredAtMs;
-        }
-      }
+    sampleCount++;
 
-      const overlapStart = Math.max(intervalStartMs, hour.windowStartMs);
-      const overlapEnd = Math.min(intervalEndMs, hour.windowEndMs);
-      if (overlapEnd > overlapStart) {
-        const durationSec = (overlapEnd - overlapStart) / 1000;
-        hour.validDurationSec += durationSec;
-        hour.weightedSum += sample.rawAdc * durationSec;
-      }
+    rawSum += sample.rawAdc;
+
+    if (
+
+      peakAdc === null ||
+
+      sample.rawAdc > peakAdc
+
+    ) {
+
+      peakAdc = sample.rawAdc;
+
+      peakAtMs = measuredAt;
+    }
+
+    // Calculate relative sensor difference.
+
+    let delta: number | null = null;
+
+    if (
+
+      typeof sample.baseline === 'number' &&
+
+      Number.isFinite(sample.baseline) &&
+
+      sample.baseline >= 0 &&
+
+      sample.baseline <= 4095
+
+    ) {
+
+      delta = Math.max(
+
+        0,
+
+        sample.rawAdc - sample.baseline
+      );
+
+    } else if (
+
+      typeof sample.delta === 'number' &&
+
+      Number.isFinite(sample.delta)
+
+    ) {
+
+      delta = Math.max(
+        0,
+        sample.delta
+      );
+    }
+
+    if (delta !== null) {
+
+      relativeSum += delta;
+
+      relativeSampleCount++;
+
+      peakDelta = Math.max(
+
+        peakDelta ?? delta,
+
+        delta
+      );
+    }
+
+    if (
+
+      typeof sample.level === 'number' &&
+
+      Number.isInteger(sample.level) &&
+
+      sample.level >= 0 &&
+
+      sample.level <= 3
+
+    ) {
+
+      highestLevel = Math.max(
+
+        highestLevel ?? sample.level,
+
+        sample.level
+      );
     }
   }
-
-  let shiftWeightedSum = 0;
-  let shiftValidDurationSec = 0;
-
-  for (const hour of hours) {
-    hour.recordedMinutes = hour.validDurationSec / 60;
-    if (hour.validDurationSec > 0) {
-      hour.meanAdc = hour.weightedSum / hour.validDurationSec;
-      hour.hasData = true;
-    } else if (hour.sampleCount > 0) {
-      hour.meanAdc = hour.peakAdc;
-      hour.hasData = true;
-    }
-    shiftWeightedSum += hour.weightedSum;
-    shiftValidDurationSec += hour.validDurationSec;
-  }
-
-  const shiftRecordedMinutes = shiftValidDurationSec / 60;
-  const shiftMeanAdc = shiftValidDurationSec > 0 ? shiftWeightedSum / shiftValidDurationSec : null;
 
   return {
-    date: istDateStr,
-    shiftStartMs,
-    shiftEndMs,
-    weightedSum: shiftWeightedSum,
-    validDurationSec: shiftValidDurationSec,
-    recordedMinutes: shiftRecordedMinutes,
-    meanAdc: shiftMeanAdc,
-    peakAdc: shiftPeakAdc,
-    peakAtMs: shiftPeakAtMs,
-    sampleCount: shiftSampleCount,
-    hasData: shiftValidDurationSec > 0 || shiftSampleCount > 0,
-    hours,
+
+    weightedSum,
+
+    validDurationSec,
+
+    recordedMinutes:
+
+      validDurationSec / 60,
+
+    meanAdc:
+
+      validDurationSec > 0
+
+        ? weightedSum /
+          validDurationSec
+
+        : null,
+
+    sampleMeanAdc:
+
+      sampleCount > 0
+
+        ? rawSum / sampleCount
+
+        : null,
+
+    peakAdc,
+
+    peakAtMs,
+
+    sampleCount,
+
+    relativeSum,
+
+    relativeSampleCount,
+
+    meanDelta:
+
+      relativeSampleCount > 0
+
+        ? relativeSum /
+          relativeSampleCount
+
+        : null,
+
+    peakDelta,
+
+    highestLevel,
+
+    hasData:
+
+      sampleCount > 0 ||
+
+      validDurationSec > 0
   };
+}
+
+// ========================================
+// CALCULATE INDIVIDUAL SHIFT SUMMARY
+// ========================================
+
+export function computeShiftSummary(
+
+  date: string,
+
+  inputSamples: ShiftSample[],
+
+  shift: ShiftName,
+
+  cadenceSec = DEFAULT_CADENCE_SEC
+
+) {
+
+  const samples =
+    prepareSamples(inputSamples);
+
+  const config =
+    SHIFT_CONFIG[shift];
+
+  const {
+
+    shiftStartMs,
+
+    shiftEndMs
+
+  } = getShiftBoundsUtcMs(
+    date,
+    shift
+  );
+
+  const summary = calculateWindow(
+
+    samples,
+
+    shiftStartMs,
+
+    shiftEndMs,
+
+    cadenceSec
+  );
+
+  const hours = [];
+
+  // Generate each working hour separately.
+
+  for (
+
+    let hour = config.startHour;
+
+    hour < config.endHour;
+
+    hour++
+
+  ) {
+
+    const windowStartMs =
+
+      getMidnightUtcMs(date) +
+
+      hour * HOUR_MS;
+
+    const windowEndMs =
+
+      windowStartMs + HOUR_MS;
+
+    const stats = calculateWindow(
+
+      samples,
+
+      windowStartMs,
+
+      windowEndMs,
+
+      cadenceSec
+    );
+
+    hours.push({
+
+      hourKey:
+
+        String(hour).padStart(
+          2,
+          '0'
+        ),
+
+      startHourIst: hour,
+
+      label:
+
+        `${formatHour(hour)} - ${formatHour(hour + 1)}`,
+
+      windowStartMs,
+
+      windowEndMs,
+
+      shift,
+
+      ...stats
+    });
+  }
+
+  return {
+
+    date,
+
+    shift,
+
+    label: config.label,
+
+    shiftStartMs,
+
+    shiftEndMs,
+
+    scheduledHours:
+
+      config.endHour -
+      config.startHour,
+
+    scheduledHoliday:
+
+      isSundayIst(date),
+
+    ...summary,
+
+    hours
+  };
+}
+
+// ========================================
+// MORNING SHIFT
+// ========================================
+
+export function computeMorningShiftSummary(
+
+  date: string,
+
+  samples: ShiftSample[],
+
+  cadenceSec = DEFAULT_CADENCE_SEC
+
+) {
+
+  return computeShiftSummary(
+
+    date,
+
+    samples,
+
+    'morning',
+
+    cadenceSec
+  );
+}
+
+// ========================================
+// AFTERNOON SHIFT
+// ========================================
+
+export function computeAfternoonShiftSummary(
+
+  date: string,
+
+  samples: ShiftSample[],
+
+  cadenceSec = DEFAULT_CADENCE_SEC
+
+) {
+
+  return computeShiftSummary(
+
+    date,
+
+    samples,
+
+    'afternoon',
+
+    cadenceSec
+  );
+}
+
+// ========================================
+// COMBINE BOTH SHIFTS
+// ========================================
+
+export function computeDailyShiftSummary(
+
+  date: string,
+
+  samples: ShiftSample[],
+
+  cadenceSec = DEFAULT_CADENCE_SEC
+
+) {
+
+  const morning =
+    computeMorningShiftSummary(
+
+      date,
+
+      samples,
+
+      cadenceSec
+    );
+
+  const afternoon =
+    computeAfternoonShiftSummary(
+
+      date,
+
+      samples,
+
+      cadenceSec
+    );
+
+  const weightedSum =
+
+    morning.weightedSum +
+
+    afternoon.weightedSum;
+
+  const validDurationSec =
+
+    morning.validDurationSec +
+
+    afternoon.validDurationSec;
+
+  const relativeSum =
+
+    morning.relativeSum +
+
+    afternoon.relativeSum;
+
+  const relativeSampleCount =
+
+    morning.relativeSampleCount +
+
+    afternoon.relativeSampleCount;
+
+  const sampleCount =
+
+    morning.sampleCount +
+
+    afternoon.sampleCount;
+
+  const peaks = [
+
+    morning.peakAdc,
+
+    afternoon.peakAdc
+
+  ].filter(
+
+    (v): v is number =>
+
+      v !== null
+  );
+
+  const deltaPeaks = [
+
+    morning.peakDelta,
+
+    afternoon.peakDelta
+
+  ].filter(
+
+    (v): v is number =>
+
+      v !== null
+  );
+
+  const levels = [
+
+    morning.highestLevel,
+
+    afternoon.highestLevel
+
+  ].filter(
+
+    (v): v is number =>
+
+      v !== null
+  );
+
+  const hasData =
+
+    morning.hasData ||
+
+    afternoon.hasData;
+
+  const scheduledHoliday =
+    isSundayIst(date);
+
+  return {
+
+    date,
+
+    timezone: 'Asia/Kolkata',
+
+    scheduledHours: 7,
+
+    scheduledHoliday,
+
+    status:
+
+      hasData
+
+        ? 'recorded'
+
+        : scheduledHoliday
+
+          ? 'holiday'
+
+          : 'no-data',
+
+    weightedSum,
+
+    validDurationSec,
+
+    recordedMinutes:
+
+      validDurationSec / 60,
+
+    meanAdc:
+
+      validDurationSec > 0
+
+        ? weightedSum /
+          validDurationSec
+
+        : null,
+
+    relativeSum,
+
+    relativeSampleCount,
+
+    meanDelta:
+
+      relativeSampleCount > 0
+
+        ? relativeSum /
+          relativeSampleCount
+
+        : null,
+
+    peakAdc:
+
+      peaks.length > 0
+
+        ? Math.max(...peaks)
+
+        : null,
+
+    peakDelta:
+
+      deltaPeaks.length > 0
+
+        ? Math.max(...deltaPeaks)
+
+        : null,
+
+    highestLevel:
+
+      levels.length > 0
+
+        ? Math.max(...levels)
+
+        : null,
+
+    sampleCount,
+
+    hasData,
+
+    morning,
+
+    afternoon,
+
+    hours: [
+
+      ...morning.hours,
+
+      ...afternoon.hours
+    ]
+  };
+}
+
+// ========================================
+// GENERATE CALENDAR DATES
+// ========================================
+
+export function getCalendarDatesIst(
+
+  fromDate: string,
+
+  toDate: string
+
+): string[] {
+
+  const start =
+    getMidnightUtcMs(fromDate);
+
+  const end =
+    getMidnightUtcMs(toDate);
+
+  if (
+
+    end < start ||
+
+    end - start > 3660 * DAY_MS
+
+  ) {
+
+    throw new Error(
+      'Invalid calendar date range.'
+    );
+  }
+
+  const dates: string[] = [];
+
+  for (
+
+    let cursor = start;
+
+    cursor <= end;
+
+    cursor += DAY_MS
+
+  ) {
+
+    dates.push(
+
+      getIstDateString(cursor)
+    );
+  }
+
+  return dates;
 }
