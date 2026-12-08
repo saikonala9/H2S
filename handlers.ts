@@ -29,17 +29,13 @@ import {
   DEFAULT_ALERT_MAX_GAP_MS
 } from './alertEngine';
 
-// ========================================
 // CONFIGURATION
-// ========================================
 
 const MIN_VALID_EPOCH_MS = Date.UTC(2024, 0, 1);
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_FRESHNESS_SEC = 120;
 
-// ========================================
 // ERROR HANDLING
-// ========================================
 
 export class HandlerError extends Error {
   constructor(
@@ -57,9 +53,7 @@ export class HandlerError extends Error {
   }
 }
 
-// ========================================
 // PAIRING INPUT
-// ========================================
 
 interface ParsedPairingInput {
   deviceId: string;
@@ -81,8 +75,7 @@ export function parsePairingInput(
 
       try {
 
-        const parsed = JSON.parse(raw)
-          as Record<string, unknown>;
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
 
         if (
           typeof parsed.deviceId === 'string' &&
@@ -181,9 +174,7 @@ export function parsePairingInput(
   };
 }
 
-// ========================================
 // PARSE MEASUREMENT TIMESTAMP
-// ========================================
 
 function parseMeasuredAtMs(
   body: Record<string, unknown>
@@ -213,9 +204,7 @@ function parseMeasuredAtMs(
   return null;
 }
 
-// ========================================
 // MORNING AND AFTERNOON SHIFT STORAGE
-// ========================================
 
 async function recomputeShiftAndHours(
   db: Firestore,
@@ -378,8 +367,6 @@ async function recomputeShiftAndHours(
         ? summary.morning
         : summary.afternoon;
 
-    // Save complete daily summary.
-
     tx.set(shiftRef, {
 
       ...summary,
@@ -411,8 +398,6 @@ async function recomputeShiftAndHours(
 
       updatedAt: now
     });
-
-    // Save all seven working hours.
 
     for (const hour of summary.hours) {
 
@@ -455,9 +440,7 @@ async function recomputeShiftAndHours(
   });
 }
 
-// ========================================
 // RECOMPUTE ASSIGNMENT ALERTS
-// ========================================
 
 async function recomputeAssignmentAlerts(
   db: Firestore,
@@ -623,9 +606,7 @@ async function recomputeAssignmentAlerts(
         );
 
       const deltaValues = matchingReadings
-
         .map(r => r.delta)
-
         .filter(
           (v): v is number => v !== null
         );
@@ -708,9 +689,7 @@ async function recomputeAssignmentAlerts(
   });
 }
 
-// ========================================
 // LEGACY WATCH PAIRING
-// ========================================
 
 export async function handlePairWatch(
   db: Firestore,
@@ -940,9 +919,7 @@ export async function handlePairWatch(
   };
 }
 
-// ========================================
 // LEGACY WATCH RECOVERY
-// ========================================
 
 export async function handleRecoverWatch(
   db: Firestore,
@@ -1149,9 +1126,7 @@ export async function handleRecoverWatch(
   };
 }
 
-// ========================================
 // PHYSICAL WATCH MEASUREMENT INGESTION
-// ========================================
 
 export async function handleIngestReading(
   db: Firestore,
@@ -1167,8 +1142,6 @@ export async function handleIngestReading(
     deviceToken,
     body
   } = params;
-
-  // Validate device identity.
 
   const bodyDeviceId =
     typeof body.deviceId === 'string'
@@ -1204,8 +1177,6 @@ export async function handleIngestReading(
     );
   }
 
-  // Validate reading ID.
-
   const readingId =
     typeof body.readingId === 'string'
       ? body.readingId.trim()
@@ -1223,8 +1194,6 @@ export async function handleIngestReading(
       'Invalid or missing readingId.'
     );
   }
-
-  // Validate actual sensor values.
 
   const rawAdc = body.rawAdc;
   const baseline = body.baseline;
@@ -1266,8 +1235,6 @@ export async function handleIngestReading(
     );
   }
 
-  // Validate measurement timestamp.
-
   const measuredAtMs =
     parseMeasuredAtMs(body);
 
@@ -1295,9 +1262,7 @@ export async function handleIngestReading(
     .collection('devices')
     .doc(deviceId);
 
-  // ======================================
   // SECURE MEASUREMENT TRANSACTION
-  // ======================================
 
   const result = await db.runTransaction(
     async tx => {
@@ -1313,8 +1278,6 @@ export async function handleIngestReading(
           'Unknown device.'
         );
       }
-
-      // Check physical watch credential.
 
       if (
         device.active === false ||
@@ -1345,8 +1308,6 @@ export async function handleIngestReading(
         device.freshnessIntervalSec > 0
           ? device.freshnessIntervalSec
           : DEFAULT_FRESHNESS_SEC;
-
-      // Find correct historical assignment.
 
       const assignments = await tx.get(
         db.collection('assignments')
@@ -1381,8 +1342,6 @@ export async function handleIngestReading(
           );
         });
 
-      // Create actual measurement record.
-
       const record = {
 
         readingId,
@@ -1408,7 +1367,7 @@ export async function handleIngestReading(
         cadenceSec
       };
 
-      // Preserve readings without a unique assignment.
+      // Preserve unassigned readings.
 
       if (matches.length !== 1) {
 
@@ -1444,8 +1403,6 @@ export async function handleIngestReading(
         };
       }
 
-      // Store under the correct worker.
-
       const assignmentDoc =
         matches[0];
 
@@ -1473,7 +1430,7 @@ export async function handleIngestReading(
         tx.get(liveRef)
       ]);
 
-      // Prevent duplicate records.
+      // Prevent duplicate measurements.
 
       if (existing.exists) {
 
@@ -1511,11 +1468,10 @@ export async function handleIngestReading(
         assignedRecord
       );
 
-      // Update current reading only for
-      // the active watch assignment.
-
       const previous =
         live.data()?.measuredAt;
+
+      // Update only the active assignment.
 
       if (
         assignment.effectiveTo == null &&
@@ -1566,9 +1522,7 @@ export async function handleIngestReading(
     };
   }
 
-  // ======================================
-  // UPDATE BOTH WORKING SHIFTS
-  // ======================================
+  // UPDATE MORNING AND AFTERNOON SHIFTS
 
   const affectedShiftDates =
     getAffectedShiftDatesIst(
@@ -1590,9 +1544,7 @@ export async function handleIngestReading(
     );
   }
 
-  // ======================================
   // UPDATE ALERT HISTORY
-  // ======================================
 
   await recomputeAssignmentAlerts(
 
@@ -1609,9 +1561,7 @@ export async function handleIngestReading(
     ) * 1000
   );
 
-  // ======================================
-  // SUCCESS RESPONSE TO WATCH
-  // ======================================
+  // SUCCESS RESPONSE
 
   return {
 
