@@ -39,8 +39,13 @@ import {
   endAssignment
 } from './watchRoutes';
 
+import {
+  getWorkerAnalytics,
+  getManagerAnalytics
+} from './analyticsRoutes';
+
 // ========================================
-// INITIALIZE FIREBASE
+// INITIALIZE FIREBASE ADMIN
 // ========================================
 
 function initAdmin() {
@@ -59,7 +64,9 @@ function initAdmin() {
   if (saJson.startsWith('{')) {
 
     initializeApp({
+
       credential: cert(JSON.parse(saJson)),
+
       projectId
     });
 
@@ -87,6 +94,7 @@ async function readJsonBody(
 ): Promise<Record<string, unknown>> {
 
   const chunks: Buffer[] = [];
+
   let total = 0;
 
   for await (const chunk of req) {
@@ -125,7 +133,7 @@ async function readJsonBody(
       Array.isArray(parsed)
     ) {
 
-      throw new Error('Invalid body');
+      throw new Error('Invalid request body');
     }
 
     return parsed as Record<string, unknown>;
@@ -145,8 +153,11 @@ async function readJsonBody(
 // ========================================
 
 function sendJson(
+
   res: http.ServerResponse,
+
   status: number,
+
   payload: unknown
 ) {
 
@@ -169,8 +180,11 @@ function sendJson(
   });
 
   res.end(
+
     status === 204
+
       ? undefined
+
       : JSON.stringify(payload)
   );
 }
@@ -180,8 +194,11 @@ function sendJson(
 // ========================================
 
 function sendApiError(
+
   res: http.ServerResponse,
+
   err: unknown,
+
   operation: string
 ) {
 
@@ -192,7 +209,9 @@ function sendApiError(
       ok: false,
 
       error: {
+
         status: err.errorCode,
+
         message: err.message
       }
     });
@@ -210,7 +229,9 @@ function sendApiError(
     ok: false,
 
     error: {
+
       status: 'internal',
+
       message: 'Internal server error.'
     }
   });
@@ -221,11 +242,15 @@ function sendApiError(
 // ========================================
 
 async function verifyBearerUid(
+
   req: http.IncomingMessage
+
 ): Promise<string> {
 
   const token = (
+
     req.headers.authorization ?? ''
+
   ).match(/^Bearer\s+(\S+)$/i)?.[1];
 
   if (!token) {
@@ -255,32 +280,52 @@ async function verifyBearerUid(
 }
 
 // ========================================
-// PUBLIC LIVE MONITORING
+// PUBLIC LIVE MONITORING TYPE
 // ========================================
 
 type PublicLivePayload = {
+
   ok: boolean;
+
   status: string;
+
   reading: {
+
     rawAdc: number;
+
     baseline: number;
+
     delta: number;
+
     level: number;
+
     measuredAtMs: number;
+
     freshnessIntervalSec: number;
+
   } | null;
 };
 
+// ========================================
+// PUBLIC LIVE MONITORING
+// ========================================
+
 async function getPublicLiveData():
+
   Promise<PublicLivePayload> {
 
   const assignmentId = (
+
     process.env.PUBLIC_ASSIGNMENT_ID ?? ''
+
   ).trim();
 
   if (
+
     !assignmentId ||
+
     !/^[A-Za-z0-9_-]{1,128}$/.test(assignmentId)
+
   ) {
 
     throw new Error(
@@ -289,7 +334,9 @@ async function getPublicLiveData():
   }
 
   const assignmentRef = db
+
     .collection('assignments')
+
     .doc(assignmentId);
 
   const assignmentSnapshot =
@@ -299,8 +346,11 @@ async function getPublicLiveData():
     assignmentSnapshot.data();
 
   if (
+
     !assignment ||
+
     assignment.effectiveTo != null
+
   ) {
 
     throw new Error(
@@ -308,9 +358,28 @@ async function getPublicLiveData():
     );
   }
 
+  // Registered workers' readings must
+  // only be available through authenticated APIs.
+
+  if (
+
+    typeof assignment.workerId === 'string' &&
+
+    assignment.workerId.length > 0
+
+  ) {
+
+    throw new Error(
+      'Private worker assignment.'
+    );
+  }
+
   const snapshot = await assignmentRef
+
     .collection('live')
+
     .doc('current')
+
     .get();
 
   const data = snapshot.data();
@@ -318,30 +387,45 @@ async function getPublicLiveData():
   if (!data) {
 
     return {
+
       ok: true,
+
       status: 'waiting',
+
       reading: null
     };
   }
 
   const rawAdc = data.rawAdc;
+
   const baseline = data.baseline;
+
   const level = data.level;
 
   if (
+
     !Number.isInteger(rawAdc) ||
+
     !Number.isInteger(baseline) ||
+
     !Number.isInteger(level) ||
+
     rawAdc < 0 ||
+
     rawAdc > 4095 ||
+
     baseline < 0 ||
+
     baseline > 4095 ||
+
     level < 0 ||
+
     level > 3
+
   ) {
 
     throw new Error(
-      'Invalid sensor reading.'
+      'Invalid stored sensor reading.'
     );
   }
 
@@ -349,8 +433,11 @@ async function getPublicLiveData():
     data.measuredAt?.toMillis() ?? null;
 
   if (
+
     typeof measuredAtMs !== 'number' ||
+
     !Number.isFinite(measuredAtMs)
+
   ) {
 
     throw new Error(
@@ -367,6 +454,7 @@ async function getPublicLiveData():
     data.freshnessIntervalSec > 0
 
       ? data.freshnessIntervalSec
+
       : 120;
 
   return {
@@ -400,25 +488,34 @@ async function getPublicLiveData():
 // ========================================
 
 let publicLiveCache: {
+
   expiresAt: number;
+
   payload: PublicLivePayload;
+
 } | null = null;
 
 let publicLivePending:
+
   Promise<PublicLivePayload> | null = null;
 
 async function getCachedPublicLiveData():
+
   Promise<PublicLivePayload> {
 
   if (
+
     publicLiveCache &&
+
     publicLiveCache.expiresAt > Date.now()
+
   ) {
 
     return publicLiveCache.payload;
   }
 
   if (publicLivePending) {
+
     return publicLivePending;
   }
 
@@ -427,7 +524,10 @@ async function getCachedPublicLiveData():
     .then(payload => {
 
       publicLiveCache = {
-        expiresAt: Date.now() + 10000,
+
+        expiresAt:
+          Date.now() + 10000,
+
         payload
       };
 
@@ -435,35 +535,54 @@ async function getCachedPublicLiveData():
     })
 
     .finally(() => {
+
       publicLivePending = null;
     });
 
   return publicLivePending;
 }
 
+// ========================================
+// WATCH CONNECTIVITY STATUS
+// ========================================
+
 function refreshPublicStatus(
+
   result: PublicLivePayload
+
 ): PublicLivePayload {
 
   if (!result.reading) {
+
     return result;
   }
 
   const ageMs =
-    Date.now() - result.reading.measuredAtMs;
+
+    Date.now() -
+
+    result.reading.measuredAtMs;
 
   const online =
 
     ageMs >= 0 &&
 
     ageMs <=
-      result.reading.freshnessIntervalSec * 1000;
+
+      result.reading.freshnessIntervalSec *
+      1000;
 
   return {
 
     ...result,
 
-    status: online ? 'online' : 'offline'
+    status:
+
+      online
+
+        ? 'online'
+
+        : 'offline'
   };
 }
 
@@ -478,13 +597,16 @@ const server = http.createServer(
     if (req.method === 'OPTIONS') {
 
       sendJson(res, 204, {});
+
       return;
     }
 
     try {
 
       const url = new URL(
+
         req.url ?? '/',
+
         'http://localhost'
       );
 
@@ -500,8 +622,14 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
-        (path === '/' || path === '/health')
+
+        (
+          path === '/' ||
+          path === '/health'
+        )
+
       ) {
 
         sendJson(res, 200, {
@@ -519,8 +647,11 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/public/live'
+
       ) {
 
         try {
@@ -529,8 +660,11 @@ const server = http.createServer(
             await getCachedPublicLiveData();
 
           sendJson(
+
             res,
+
             200,
+
             refreshPublicStatus(payload)
           );
 
@@ -557,12 +691,17 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/manager/session'
+
       ) {
 
         const uid = await requireManager(
+
           auth,
+
           authorization
         );
 
@@ -580,8 +719,11 @@ const server = http.createServer(
             email: user.email ?? '',
 
             displayName:
+
               user.displayName ??
+
               user.email ??
+
               'Company Manager',
 
             role: 'manager',
@@ -590,8 +732,11 @@ const server = http.createServer(
               'server_allowlist',
 
             projectId:
+
               process.env.FIREBASE_PROJECT_ID ||
+
               process.env.GCLOUD_PROJECT ||
+
               'h2sapp-eb2fb'
           }
         });
@@ -604,17 +749,24 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/manager/workers'
+
       ) {
 
         const result = await listWorkers(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -623,12 +775,17 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'POST' &&
+
         path === '/api/manager/workers'
+
       ) {
 
         await requireManager(
+
           auth,
+
           authorization
         );
 
@@ -636,13 +793,18 @@ const server = http.createServer(
           await readJsonBody(req);
 
         const result = await registerWorker(
+
           db,
+
           auth,
+
           authorization,
+
           body
         );
 
         sendJson(res, 201, result);
+
         return;
       }
 
@@ -651,31 +813,43 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/manager/watches'
+
       ) {
 
         const result = await listWatches(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
       // ==================================
-      // MANAGER: REGISTER NEW WATCH
+      // MANAGER: REGISTER WATCH
       // ==================================
 
       if (
+
         method === 'POST' &&
+
         path === '/api/manager/watches'
+
       ) {
 
         await requireManager(
+
           auth,
+
           authorization
         );
 
@@ -683,13 +857,18 @@ const server = http.createServer(
           await readJsonBody(req);
 
         const result = await registerWatch(
+
           db,
+
           auth,
+
           authorization,
+
           body
         );
 
         sendJson(res, 201, result);
+
         return;
       }
 
@@ -698,17 +877,24 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/manager/assignments'
+
       ) {
 
         const result = await listAssignments(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -717,12 +903,17 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'POST' &&
+
         path === '/api/manager/assignments'
+
       ) {
 
         await requireManager(
+
           auth,
+
           authorization
         );
 
@@ -730,13 +921,20 @@ const server = http.createServer(
           await readJsonBody(req);
 
         const result = await createAssignment(
+
           db,
+
           auth,
+
           authorization,
+
           body
         );
 
+        publicLiveCache = null;
+
         sendJson(res, 201, result);
+
         return;
       }
 
@@ -745,25 +943,126 @@ const server = http.createServer(
       // ==================================
 
       const endAssignmentMatch = path.match(
+
         /^\/api\/manager\/assignments\/([A-Za-z0-9_-]{1,128})\/end$/
       );
 
       if (
+
         method === 'POST' &&
+
         endAssignmentMatch
+
       ) {
 
         const assignmentId =
           endAssignmentMatch[1];
 
         const result = await endAssignment(
+
           db,
+
           auth,
+
           authorization,
+
           assignmentId
         );
 
+        publicLiveCache = null;
+
         sendJson(res, 200, result);
+
+        return;
+      }
+
+      // ==================================
+      // SHARED ANALYTICS APIs
+      // ==================================
+
+      if (
+
+        method === 'GET' &&
+
+        (
+
+          path === '/api/worker/analytics' ||
+
+          path === '/api/manager/analytics'
+
+        )
+
+      ) {
+
+        const input = {
+
+          workerId:
+
+            url.searchParams.get('workerId') ??
+            '',
+
+          fromDate:
+
+            url.searchParams.get('fromDate') ??
+
+            url.searchParams.get('from') ??
+
+            '',
+
+          toDate:
+
+            url.searchParams.get('toDate') ??
+
+            url.searchParams.get('to') ??
+
+            '',
+
+          groupBy:
+
+            url.searchParams.get('groupBy') ??
+            'day',
+
+          shift:
+
+            url.searchParams.get('shift') ??
+            'all'
+        };
+
+        // WORKER PERSONAL ANALYTICS
+
+        if (path === '/api/worker/analytics') {
+
+          const result = await getWorkerAnalytics(
+
+            db,
+
+            auth,
+
+            authorization,
+
+            input
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // MANAGER WORKER ANALYTICS
+
+        const result = await getManagerAnalytics(
+
+          db,
+
+          auth,
+
+          authorization,
+
+          input
+        );
+
+        sendJson(res, 200, result);
+
         return;
       }
 
@@ -772,20 +1071,27 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'POST' &&
+
         path === '/api/worker/login'
+
       ) {
 
         const body =
           await readJsonBody(req);
 
         const result = await loginWorker(
+
           db,
+
           auth,
+
           body
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -794,20 +1100,30 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         (
+
           path === '/api/worker/session' ||
+
           path === '/api/worker/profile'
+
         )
+
       ) {
 
         const result = await getWorkerProfile(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -816,17 +1132,24 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/worker/assignment'
+
       ) {
 
         const result = await getWorkerAssignment(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -835,17 +1158,24 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/worker/live'
+
       ) {
 
         const result = await getWorkerLive(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -854,8 +1184,11 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/worker/history'
+
       ) {
 
         const fromDate =
@@ -875,14 +1208,20 @@ const server = http.createServer(
           '';
 
         const result = await getWorkerHistory(
+
           db,
+
           auth,
+
           authorization,
+
           fromDate,
+
           toDate
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
@@ -891,27 +1230,73 @@ const server = http.createServer(
       // ==================================
 
       if (
+
         method === 'GET' &&
+
         path === '/api/worker/alerts'
+
       ) {
 
         const result = await getWorkerAlerts(
+
           db,
+
           auth,
+
           authorization
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
       // ==================================
-      // EXISTING WATCH INGESTION
+      // WORKER LOGOUT
       // ==================================
 
       if (
+
         method === 'POST' &&
+
+        path === '/api/worker/logout'
+
+      ) {
+
+        // Verify worker identity.
+
+        await getWorkerProfile(
+
+          db,
+
+          auth,
+
+          authorization
+        );
+
+        // The website must remove its
+        // stored session and authentication token.
+
+        sendJson(res, 200, {
+
+          ok: true,
+
+          message: 'Clear local session.'
+        });
+
+        return;
+      }
+
+      // ==================================
+      // PHYSICAL WATCH DATA INGESTION
+      // ==================================
+
+      if (
+
+        method === 'POST' &&
+
         path === '/ingestReading'
+
       ) {
 
         const body =
@@ -932,11 +1317,15 @@ const server = http.createServer(
           bearerToken ||
 
           String(
+
             req.headers['x-device-token'] ?? ''
+
           ).trim();
 
         const result = await handleIngestReading(
+
           db,
+
           {
 
             headerDeviceId:
@@ -954,20 +1343,39 @@ const server = http.createServer(
         );
 
         sendJson(res, 200, result);
+
         return;
       }
 
       // ==================================
-      // EXISTING WATCH PAIRING
+      // LEGACY WATCH PAIRING
       // ==================================
 
       if (
+
         method === 'POST' &&
+
         path === '/pairWatch'
+
       ) {
 
-        const uid =
-          await verifyBearerUid(req);
+        // Legacy pairing disabled by default.
+        // Enable only for controlled migration.
+
+        if (
+
+          process.env.ENABLE_LEGACY_PAIRING !== 'true'
+
+        ) {
+
+          throw new HandlerError(
+            403,
+            'permission-denied',
+            'Use manager watch assignment.'
+          );
+        }
+
+        const uid = await verifyBearerUid(req);
 
         const body =
           await readJsonBody(req);
@@ -975,6 +1383,7 @@ const server = http.createServer(
         const data =
 
           typeof body.data === 'object' &&
+
           body.data !== null
 
             ? body.data as Record<string, unknown>
@@ -982,23 +1391,45 @@ const server = http.createServer(
             : body;
 
         const result = await handlePairWatch(
+
           db,
+
           uid,
+
           data
         );
 
+        publicLiveCache = null;
+
         sendJson(res, 200, { result });
+
         return;
       }
 
       // ==================================
-      // EXISTING WATCH RECOVERY
+      // LEGACY WATCH RECOVERY
       // ==================================
 
       if (
+
         method === 'POST' &&
+
         path === '/recoverWatch'
+
       ) {
+
+        if (
+
+          process.env.ENABLE_LEGACY_PAIRING !== 'true'
+
+        ) {
+
+          throw new HandlerError(
+            403,
+            'permission-denied',
+            'Contact the watch manager.'
+          );
+        }
 
         const uid =
           await verifyBearerUid(req);
@@ -1009,6 +1440,7 @@ const server = http.createServer(
         const data =
 
           typeof body.data === 'object' &&
+
           body.data !== null
 
             ? body.data as Record<string, unknown>
@@ -1016,12 +1448,18 @@ const server = http.createServer(
             : body;
 
         const result = await handleRecoverWatch(
+
           db,
+
           uid,
+
           data
         );
 
+        publicLiveCache = null;
+
         sendJson(res, 200, { result });
+
         return;
       }
 
@@ -1033,14 +1471,22 @@ const server = http.createServer(
 
         ok: false,
 
-        error: 'Endpoint not found.'
+        error: {
+
+          status: 'not-found',
+
+          message: 'Endpoint not found.'
+        }
       });
 
     } catch (err) {
 
       sendApiError(
+
         res,
+
         err,
+
         req.method ?? 'unknown'
       );
     }
@@ -1052,6 +1498,7 @@ const server = http.createServer(
 // ========================================
 
 const PORT = Number(
+
   process.env.PORT || 8081
 );
 
@@ -1068,31 +1515,54 @@ server.listen(
     );
 
     console.log(
-      'Firebase: h2sapp-eb2fb'
+      'Firebase project: h2sapp-eb2fb'
     );
 
     console.log(
-      'Public live monitoring API enabled'
+      'Manager authentication enabled'
     );
 
     console.log(
-      'Worker monitoring APIs enabled'
+      'Worker registration enabled'
     );
 
     console.log(
-      'Manager authentication API enabled'
+      'Watch registration enabled'
     );
 
     console.log(
-      'Worker registration API enabled'
+      'Watch assignment enabled'
     );
 
     console.log(
-      'Watch registration API enabled'
+      'Worker live monitoring enabled'
     );
 
     console.log(
-      'Watch assignment APIs enabled'
+      'Worker history enabled'
+    );
+
+    console.log(
+      'Worker alerts enabled'
+    );
+
+    console.log(
+      'Shared analytics enabled'
+    );
+
+    console.log(
+      'Manager analytics: /api/manager/analytics'
+    );
+
+    console.log(
+      'Worker analytics: /api/worker/analytics'
+    );
+
+    console.log(
+      'Legacy pairing enabled: ' +
+      (
+        process.env.ENABLE_LEGACY_PAIRING === 'true'
+      )
     );
   }
 );
