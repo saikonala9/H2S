@@ -370,7 +370,7 @@ export async function loginWorker(
 
     throw new HandlerError(
       503,
-      'unavailable',
+      'failed-precondition',
       'Firebase authentication is not configured.'
     );
   }
@@ -800,7 +800,7 @@ export async function getWorkerHistory(
 
       throw new HandlerError(
         413,
-        'resource-exhausted',
+        'failed-precondition',
         'Large report requires historical aggregation.'
       );
     }
