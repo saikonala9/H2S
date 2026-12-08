@@ -6,7 +6,6 @@ import {
 } from 'firebase-admin/firestore';
 
 import { HandlerError } from './handlers';
-
 import { requireManager } from './managerRoutes';
 
 import {
@@ -15,45 +14,49 @@ import {
   Shift
 } from './analytics';
 
-// ========================================
+import {
+  AggregateStats,
+  DailyAggregate,
+  emptyAggregate,
+  emptyDailyAggregate,
+  updateDailyAggregate,
+  mergeAggregates,
+  aggregateShift
+} from './hourlyAggregates';
+
 // CONFIGURATION
-// ========================================
 
 const IST_OFFSET_MS = 19800000;
 const DAY_MS = 86400000;
+const HOUR_MS = 3600000;
 
-const MAX_RECORDS = 10000;
+const MAX_LEGACY_READINGS = 10000;
 
-// ========================================
-// HELPER FUNCTIONS
-// ========================================
+// BASIC HELPERS
 
 function textValue(value: unknown): string {
-
   return typeof value === 'string'
     ? value.trim()
     : '';
 }
 
-function todayIst(): string {
+function dateIst(ms: number): string {
+  return new Date(ms + IST_OFFSET_MS)
+    .toISOString()
+    .slice(0, 10);
+}
 
-  return new Date(
-    Date.now() + IST_OFFSET_MS
-  ).toISOString().slice(0, 10);
+function todayIst(): string {
+  return dateIst(Date.now());
 }
 
 function toMs(value: unknown): number | null {
-
-  if (value instanceof Timestamp) {
-    return value.toMillis();
-  }
-
-  return null;
+  return value instanceof Timestamp
+    ? value.toMillis()
+    : null;
 }
 
-// ========================================
-// VALIDATE REPORT DATE
-// ========================================
+// VALIDATE CALENDAR DATE
 
 function parseDate(date: string): number {
 
@@ -62,15 +65,9 @@ function parseDate(date: string): number {
   );
 
   if (
-
     !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
-
     !Number.isFinite(ms) ||
-
-    new Date(ms + IST_OFFSET_MS)
-      .toISOString()
-      .slice(0, 10) !== date
-
+    dateIst(ms) !== date
   ) {
 
     throw new HandlerError(
@@ -83,31 +80,25 @@ function parseDate(date: string): number {
   return ms;
 }
 
-// ========================================
-// REPORT OPTIONS
-// ========================================
+// REPORT CONFIGURATION
 
 function parseOptions(
   input: Record<string, unknown>
 ) {
 
   const fromDate =
-
     textValue(input.fromDate) ||
     todayIst();
 
   const toDate =
-
     textValue(input.toDate) ||
     fromDate;
 
   const groupBy =
-
     textValue(input.groupBy) ||
     'day';
 
   const shift =
-
     textValue(input.shift) ||
     'all';
 
@@ -117,11 +108,8 @@ function parseOptions(
     parseDate(toDate) + DAY_MS;
 
   if (
-
     endMs <= startMs ||
-
     endMs - startMs > 3660 * DAY_MS
-
   ) {
 
     throw new HandlerError(
@@ -156,11 +144,8 @@ function parseOptions(
   }
 
   if (
-
     groupBy === 'hour' &&
-
     endMs - startMs > 31 * DAY_MS
-
   ) {
 
     throw new HandlerError(
@@ -186,24 +171,25 @@ function parseOptions(
   };
 }
 
-// ========================================
-// VERIFY WORKER AUTHENTICATION
-// ========================================
+type ReportOptions =
+  ReturnType<typeof parseOptions>;
+
+interface ReportWorker {
+  workerId: string;
+  uid: string;
+  name: string;
+}
+
+// VERIFY WORKER IDENTITY
 
 async function requireAnalyticsWorker(
-
   db: Firestore,
-
   auth: Auth,
-
   authorization: string
-
-) {
+): Promise<ReportWorker> {
 
   const token = authorization.match(
-
     /^Bearer\s+(\S+)$/i
-
   )?.[1];
 
   if (!token) {
@@ -234,13 +220,9 @@ async function requireAnalyticsWorker(
   }
 
   const snapshot = await db
-
     .collection('workers')
-
     .where('firebaseUid', '==', uid)
-
     .limit(2)
-
     .get();
 
   if (snapshot.size !== 1) {
@@ -253,17 +235,12 @@ async function requireAnalyticsWorker(
   }
 
   const doc = snapshot.docs[0];
-
   const worker = doc.data();
 
   if (
-
     worker.active === false ||
-
     worker.status === 'inactive' ||
-
     worker.status === 'disabled'
-
   ) {
 
     throw new HandlerError(
@@ -279,51 +256,172 @@ async function requireAnalyticsWorker(
 
     uid,
 
-    name: worker.name ?? ''
+    name: textValue(worker.name)
   };
 }
 
-// ========================================
-// LOAD ACTUAL WORKER MEASUREMENTS
-// ========================================
+// VERIFY AGGREGATE STATISTICS
 
-async function loadWorkerMeasurements(
+function validStats(
+  value: unknown
+): value is AggregateStats {
 
+  if (
+    typeof value !== 'object' ||
+    value === null
+  ) {
+    return false;
+  }
+
+  const s = value as AggregateStats;
+
+  if (
+    !Number.isSafeInteger(s.measurementCount) ||
+    s.measurementCount < 0 ||
+    !Number.isSafeInteger(s.relativeSum) ||
+    s.relativeSum < 0 ||
+    s.relativeSum >
+      s.measurementCount * 4095 ||
+    !Number.isSafeInteger(s.highSampleCount) ||
+    s.highSampleCount < 0 ||
+    s.highSampleCount > s.measurementCount ||
+    s.hasData !== (s.measurementCount > 0)
+  ) {
+    return false;
+  }
+
+  if (s.measurementCount === 0) {
+
+    return (
+      s.relativeSum === 0 &&
+      s.average === null &&
+      s.minReading === null &&
+      s.maxReading === null &&
+      s.highestAlertLevel === null
+    );
+  }
+
+  return (
+    typeof s.average === 'number' &&
+    Number.isFinite(s.average) &&
+    Math.abs(
+      s.average -
+      s.relativeSum / s.measurementCount
+    ) < 0.000001 &&
+
+    typeof s.minReading === 'number' &&
+    Number.isInteger(s.minReading) &&
+    s.minReading >= 0 &&
+
+    typeof s.maxReading === 'number' &&
+    Number.isInteger(s.maxReading) &&
+    s.maxReading <= 4095 &&
+    s.maxReading >= s.minReading &&
+
+    s.average >= s.minReading &&
+    s.average <= s.maxReading &&
+
+    typeof s.highestAlertLevel === 'number' &&
+    Number.isInteger(s.highestAlertLevel) &&
+    s.highestAlertLevel >= 0 &&
+    s.highestAlertLevel <= 3
+  );
+}
+
+// MERGE DAY STATISTICS
+
+function mergeDays(
+  first: DailyAggregate,
+  second: DailyAggregate
+): DailyAggregate {
+
+  const result: DailyAggregate = {
+
+    date: first.date,
+
+    overall: mergeAggregates(
+      first.overall,
+      second.overall
+    ),
+
+    morning: mergeAggregates(
+      first.morning,
+      second.morning
+    ),
+
+    afternoon: mergeAggregates(
+      first.afternoon,
+      second.afternoon
+    ),
+
+    offShift: mergeAggregates(
+      first.offShift,
+      second.offShift
+    ),
+
+    hours: {
+      ...first.hours
+    }
+  };
+
+  for (
+    const [hour, stats]
+    of Object.entries(second.hours)
+  ) {
+
+    result.hours[hour] =
+      mergeAggregates(
+
+        result.hours[hour] ??
+          emptyAggregate(),
+
+        stats
+      );
+  }
+
+  return result;
+}
+
+// LOAD VERIFIED WORKER HISTORY
+
+async function loadWorkerDays(
   db: Firestore,
-
-  workerUid: string,
-
-  workerId: string,
-
-  startMs: number,
-
-  endMs: number
-
+  worker: ReportWorker,
+  options: ReportOptions
 ) {
 
-  const readings:
-    Record<string, unknown>[] = [];
+  const days = new Map<
+    string,
+    DailyAggregate
+  >();
 
-  let scannedRecords = 0;
+  let legacyReadCount = 0;
+  let aggregateDaysUsed = 0;
+  let rawDaysUsed = 0;
+
+  const nowMs = Date.now();
 
   const assignments = await db
-
     .collection('assignments')
-
-    .where('activeUid', '==', workerUid)
-
+    .where('activeUid', '==', worker.uid)
     .get();
 
-  const actualEndMs = Math.min(
+  // Store data from multiple assignments
+  // under the same calendar date.
 
-    endMs,
+  function saveDay(day: DailyAggregate) {
 
-    Date.now() + 1
-  );
+    const existing =
+      days.get(day.date);
 
-  if (actualEndMs <= startMs) {
+    days.set(
 
-    return readings;
+      day.date,
+
+      existing
+        ? mergeDays(existing, day)
+        : day
+    );
   }
 
   for (const assignmentDoc of assignments.docs) {
@@ -331,16 +429,10 @@ async function loadWorkerMeasurements(
     const assignment =
       assignmentDoc.data();
 
-    // Confirm worker ownership.
-
     if (
-
       typeof assignment.workerId === 'string' &&
-
-      assignment.workerId !== workerId
-
+      assignment.workerId !== worker.workerId
     ) {
-
       continue;
     }
 
@@ -351,201 +443,300 @@ async function loadWorkerMeasurements(
       toMs(assignment.effectiveTo);
 
     if (effectiveFrom === null) {
-
       continue;
     }
 
     if (
-
       assignment.effectiveTo != null &&
-
       effectiveTo === null
-
     ) {
-
       continue;
     }
 
-    // Include only the assignment period.
-
-    const queryStart = Math.max(
-
-      startMs,
-
+    const startMs = Math.max(
+      options.startMs,
       effectiveFrom
     );
 
-    const queryEnd = Math.min(
-
-      actualEndMs,
-
+    const endMs = Math.min(
+      options.endMs,
       effectiveTo ??
-      Number.POSITIVE_INFINITY
+        Number.POSITIVE_INFINITY,
+      nowMs + 1
     );
 
-    if (queryEnd <= queryStart) {
-
+    if (endMs <= startMs) {
       continue;
     }
 
-    const remaining =
-      MAX_RECORDS - scannedRecords;
+    const firstDate =
+      dateIst(startMs);
 
-    const measurements = await assignmentDoc.ref
+    const lastDate =
+      dateIst(endMs - 1);
 
-      .collection('measurements')
+    // Load existing daily aggregates.
 
-      .where(
+    const aggregateSnapshot =
+      await assignmentDoc.ref
+        .collection('dailyAggregates')
+        .where('date', '>=', firstDate)
+        .where('date', '<=', lastDate)
+        .get();
 
-        'measuredAt',
+    const trustedDays =
+      new Map<string, DailyAggregate>();
 
-        '>=',
-
-        Timestamp.fromMillis(queryStart)
-      )
-
-      .where(
-
-        'measuredAt',
-
-        '<',
-
-        Timestamp.fromMillis(queryEnd)
-      )
-
-      .orderBy('measuredAt', 'asc')
-
-      .limit(remaining + 1)
-
-      .get();
-
-    if (measurements.size > remaining) {
-
-      throw new HandlerError(
-        413,
-        'failed-precondition',
-        'Report contains too many readings. Select a shorter date range.'
-      );
-    }
-
-    scannedRecords += measurements.size;
-
-    for (const doc of measurements.docs) {
+    for (const doc of aggregateSnapshot.docs) {
 
       const data = doc.data();
 
-      const measuredAtMs =
-        toMs(data.measuredAt);
-
-      if (measuredAtMs === null) {
-
-        continue;
-      }
-
-      // Reject records explicitly linked
-      // to a different worker.
+      // Only explicitly verified complete
+      // aggregates may replace raw readings.
 
       if (
-
-        typeof data.workerUid === 'string' &&
-
-        data.workerUid !== workerUid
-
+        data.schemaVersion !== 1 ||
+        data.coverageComplete !== true ||
+        data.assignmentId !== assignmentDoc.id ||
+        data.workerUid !== worker.uid ||
+        (
+          data.workerId !== worker.workerId &&
+          data.workerId !== null
+        ) ||
+        data.date !== doc.id ||
+        !validStats(data.overall) ||
+        !validStats(data.morning) ||
+        !validStats(data.afternoon) ||
+        !validStats(data.offShift) ||
+        !data.hours ||
+        typeof data.hours !== 'object'
       ) {
-
         continue;
+      }
+
+      const hours = Object.entries(data.hours);
+
+      if (
+        hours.some(([key, value]) =>
+
+          !/^(0[0-9]|1[0-9]|2[0-3])$/
+            .test(key) ||
+
+          !validStats(value)
+        )
+      ) {
+        continue;
+      }
+
+      let check = emptyAggregate();
+
+      for (const [, value] of hours) {
+
+        check = mergeAggregates(
+          check,
+          value as AggregateStats
+        );
       }
 
       if (
+        check.measurementCount !==
+          data.overall.measurementCount ||
 
-        typeof data.workerId === 'string' &&
+        check.relativeSum !==
+          data.overall.relativeSum ||
 
-        data.workerId !== workerId
-
+        check.highSampleCount !==
+          data.overall.highSampleCount
       ) {
+        continue;
+      }
+
+      trustedDays.set(
+        data.date,
+        data as DailyAggregate
+      );
+    }
+
+    // Review each actual calendar date.
+
+    for (
+
+      let dayStart = parseDate(firstDate);
+
+      dayStart <= parseDate(lastDate);
+
+      dayStart += DAY_MS
+
+    ) {
+
+      const date =
+        dateIst(dayStart);
+
+      const dayEnd =
+        dayStart + DAY_MS;
+
+      const queryStart = Math.max(
+        startMs,
+        dayStart
+      );
+
+      const queryEnd = Math.min(
+        endMs,
+        dayEnd
+      );
+
+      if (queryEnd <= queryStart) {
+        continue;
+      }
+
+      const trusted =
+        trustedDays.get(date);
+
+      // Use aggregates only for complete,
+      // past calendar-day windows.
+
+      if (
+        trusted &&
+        queryStart === dayStart &&
+        queryEnd === dayEnd
+      ) {
+
+        saveDay(trusted);
+
+        aggregateDaysUsed++;
 
         continue;
       }
 
-      readings.push({
+      // Read actual original measurements
+      // when aggregates are absent or incomplete.
 
-        readingId: doc.id,
+      const remaining =
+        MAX_LEGACY_READINGS - legacyReadCount;
 
-        assignmentId: assignmentDoc.id,
+      const snapshot =
+        await assignmentDoc.ref
+          .collection('measurements')
+          .where(
+            'measuredAt',
+            '>=',
+            Timestamp.fromMillis(queryStart)
+          )
+          .where(
+            'measuredAt',
+            '<',
+            Timestamp.fromMillis(queryEnd)
+          )
+          .orderBy('measuredAt', 'asc')
+          .limit(remaining + 1)
+          .get();
 
-        deviceId: assignment.deviceId,
+      if (snapshot.size > remaining) {
 
-        workerId,
+        throw new HandlerError(
+          413,
+          'failed-precondition',
+          'Historical aggregates require backfilling. Select a shorter date range.'
+        );
+      }
 
-        measuredAtMs,
+      legacyReadCount += snapshot.size;
 
-        rawAdc: data.rawAdc,
+      let daily =
+        emptyDailyAggregate(date);
 
-        baseline: data.baseline,
+      for (const doc of snapshot.docs) {
 
-        level: data.level,
+        const d = doc.data();
 
-        delta:
+        const measuredAtMs =
+          toMs(d.measuredAt);
 
-          typeof data.rawAdc === 'number' &&
+        if (measuredAtMs === null) {
+          continue;
+        }
 
-          typeof data.baseline === 'number'
+        if (
+          typeof d.workerUid === 'string' &&
+          d.workerUid !== worker.uid
+        ) {
+          continue;
+        }
 
-            ? Math.max(
+        if (
+          typeof d.workerId === 'string' &&
+          d.workerId !== worker.workerId
+        ) {
+          continue;
+        }
 
-                0,
+        if (
+          typeof d.rawAdc !== 'number' ||
+          typeof d.baseline !== 'number' ||
+          typeof d.level !== 'number'
+        ) {
+          continue;
+        }
 
-                data.rawAdc - data.baseline
-              )
+        daily = updateDailyAggregate(
 
-            : null
-      });
+          daily,
+
+          {
+
+            measuredAtMs,
+
+            rawAdc: d.rawAdc,
+
+            baseline: d.baseline,
+
+            level: d.level
+          }
+        );
+      }
+
+      saveDay(daily);
+
+      rawDaysUsed++;
     }
   }
 
-  return readings;
+  return {
+
+    days,
+
+    aggregateDaysUsed,
+
+    rawDaysUsed,
+
+    legacyReadCount
+  };
 }
 
-// ========================================
-// SHARED REPORT GENERATOR
-// ========================================
+// GENERATE SHARED HISTORICAL REPORT
 
 async function generateWorkerReport(
-
   db: Firestore,
-
-  worker: {
-
-    workerId: string;
-
-    uid: string;
-
-    name: string;
-  },
-
+  worker: ReportWorker,
   input: Record<string, unknown>
-
 ) {
 
-  const options = parseOptions(input);
+  const options =
+    parseOptions(input);
 
-  const measurements =
-    await loadWorkerMeasurements(
-
+  const loaded =
+    await loadWorkerDays(
       db,
-
-      worker.uid,
-
-      worker.workerId,
-
-      options.startMs,
-
-      options.endMs
+      worker,
+      options
     );
 
-  const analytics = calculateAnalytics(
+  // Use the existing analytics engine
+  // to generate real calendar boundaries.
 
-    measurements,
+  const report = calculateAnalytics(
+
+    [],
 
     options.fromDate,
 
@@ -555,6 +746,90 @@ async function generateWorkerReport(
 
     options.shift
   );
+
+  // Merge hourly statistics into the
+  // requested report periods.
+
+  for (const daily of loaded.days.values()) {
+
+    const midnight =
+      parseDate(daily.date);
+
+    for (
+      const [hourKey, stats]
+      of Object.entries(daily.hours)
+    ) {
+
+      const hour =
+        Number(hourKey);
+
+      const shift =
+        aggregateShift(hour);
+
+      if (
+        options.shift !== 'all' &&
+        options.shift !== shift
+      ) {
+        continue;
+      }
+
+      const hourMs =
+        midnight + hour * HOUR_MS;
+
+      let lo = 0;
+      let hi = report.rows.length - 1;
+
+      while (lo <= hi) {
+
+        const mid =
+          Math.floor((lo + hi) / 2);
+
+        const row =
+          report.rows[mid];
+
+        if (hourMs < row.startMs) {
+
+          hi = mid - 1;
+
+        } else if (
+          hourMs >= row.endMs
+        ) {
+
+          lo = mid + 1;
+
+        } else {
+
+          row.stats = mergeAggregates(
+            row.stats,
+            stats
+          );
+
+          row.shifts[shift] =
+            mergeAggregates(
+              row.shifts[shift],
+              stats
+            );
+
+          report.overall =
+            mergeAggregates(
+              report.overall,
+              stats
+            );
+
+          report.shiftBreakdown[shift] =
+            mergeAggregates(
+              report.shiftBreakdown[shift],
+              stats
+            );
+
+          break;
+        }
+      }
+    }
+  }
+
+  // Return identical report formats to
+  // the manager and worker websites.
 
   return {
 
@@ -569,24 +844,41 @@ async function generateWorkerReport(
 
     source: 'firebase',
 
-    ...analytics
+    ...report,
+
+    dataSources: {
+
+      aggregateDaysUsed:
+        loaded.aggregateDaysUsed,
+
+      rawDaysUsed:
+        loaded.rawDaysUsed,
+
+      legacyReadCount:
+        loaded.legacyReadCount
+    },
+
+    rows: report.rows.map(row => ({
+
+      ...row,
+
+      status:
+        row.stats.hasData
+          ? 'recorded'
+          : row.scheduledHoliday
+            ? 'holiday'
+            : 'no-data'
+    }))
   };
 }
 
-// ========================================
 // WORKER PERSONAL ANALYTICS
-// ========================================
 
 export async function getWorkerAnalytics(
-
   db: Firestore,
-
   auth: Auth,
-
   authorization: string,
-
   input: Record<string, unknown>
-
 ) {
 
   const worker =
@@ -609,26 +901,17 @@ export async function getWorkerAnalytics(
   );
 }
 
-// ========================================
-// MANAGER WORKER ANALYTICS
-// ========================================
+// MANAGER ANALYTICS FOR SELECTED WORKER
 
 export async function getManagerAnalytics(
-
   db: Firestore,
-
   auth: Auth,
-
   authorization: string,
-
   input: Record<string, unknown>
-
 ) {
 
   await requireManager(
-
     auth,
-
     authorization
   );
 
@@ -636,7 +919,8 @@ export async function getManagerAnalytics(
     textValue(input.workerId);
 
   if (
-    !/^[A-Za-z0-9_-]{1,64}$/.test(workerId)
+    !/^[A-Za-z0-9_-]{1,64}$/
+      .test(workerId)
   ) {
 
     throw new HandlerError(
@@ -646,15 +930,13 @@ export async function getManagerAnalytics(
     );
   }
 
-  const snapshot = await db
+  const snapshot =
+    await db.collection('workers')
+      .doc(workerId)
+      .get();
 
-    .collection('workers')
-
-    .doc(workerId)
-
-    .get();
-
-  const worker = snapshot.data();
+  const worker =
+    snapshot.data();
 
   if (!worker) {
 
@@ -687,7 +969,7 @@ export async function getManagerAnalytics(
 
       uid,
 
-      name: worker.name ?? ''
+      name: textValue(worker.name)
     },
 
     input
