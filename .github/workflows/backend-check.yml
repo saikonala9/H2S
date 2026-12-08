@@ -1,0 +1,40 @@
+name: H2S Backend Compilation Check
+
+on:
+  push:
+    branches:
+      - multi-worker-integration
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Compile backend
+        run: npm run build
+
+      - name: Check TypeScript errors
+        run: npx --no-install tsc --noEmit
+
+      - name: Compilation successful
+        run: echo "Backend compilation completed successfully."
