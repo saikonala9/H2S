@@ -29,15 +29,24 @@ import {
   DEFAULT_ALERT_MAX_GAP_MS
 } from './alertEngine';
 
+import {
+  prepareAggregateUpdate
+} from './hourlyAggregates';
+
+// ========================================
 // CONFIGURATION
+// ========================================
 
 const MIN_VALID_EPOCH_MS = Date.UTC(2024, 0, 1);
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_FRESHNESS_SEC = 120;
 
+// ========================================
 // ERROR HANDLING
+// ========================================
 
 export class HandlerError extends Error {
+
   constructor(
     public readonly statusCode: number,
     public readonly errorCode:
@@ -49,11 +58,14 @@ export class HandlerError extends Error {
       | 'conflict',
     message: string
   ) {
+
     super(message);
   }
 }
 
+// ========================================
 // PAIRING INPUT
+// ========================================
 
 interface ParsedPairingInput {
   deviceId: string;
@@ -174,7 +186,9 @@ export function parsePairingInput(
   };
 }
 
+// ========================================
 // PARSE MEASUREMENT TIMESTAMP
+// ========================================
 
 function parseMeasuredAtMs(
   body: Record<string, unknown>
@@ -204,7 +218,9 @@ function parseMeasuredAtMs(
   return null;
 }
 
+// ========================================
 // MORNING AND AFTERNOON SHIFT STORAGE
+// ========================================
 
 async function recomputeShiftAndHours(
   db: Firestore,
@@ -399,6 +415,8 @@ async function recomputeShiftAndHours(
       updatedAt: now
     });
 
+    // SAVE ALL SEVEN WORKING HOURS
+
     for (const hour of summary.hours) {
 
       const hourRef = shiftRef
@@ -440,7 +458,9 @@ async function recomputeShiftAndHours(
   });
 }
 
+// ========================================
 // RECOMPUTE ASSIGNMENT ALERTS
+// ========================================
 
 async function recomputeAssignmentAlerts(
   db: Firestore,
@@ -613,7 +633,11 @@ async function recomputeAssignmentAlerts(
 
       const peakDelta =
         deltaValues.length > 0
-          ? Math.max(...deltaValues)
+          ? deltaValues.reduce(
+              (maximum, value) =>
+                Math.max(maximum, value),
+              0
+            )
           : null;
 
       const triggerDelta =
@@ -651,7 +675,9 @@ async function recomputeAssignmentAlerts(
 
         endedAt:
           endedAtMs !== null
-            ? Timestamp.fromMillis(endedAtMs)
+            ? Timestamp.fromMillis(
+                endedAtMs
+              )
             : null,
 
         highestLevel:
@@ -689,7 +715,9 @@ async function recomputeAssignmentAlerts(
   });
 }
 
+// ========================================
 // LEGACY WATCH PAIRING
+// ========================================
 
 export async function handlePairWatch(
   db: Firestore,
@@ -919,7 +947,9 @@ export async function handlePairWatch(
   };
 }
 
+// ========================================
 // LEGACY WATCH RECOVERY
+// ========================================
 
 export async function handleRecoverWatch(
   db: Firestore,
@@ -1126,7 +1156,9 @@ export async function handleRecoverWatch(
   };
 }
 
+// ========================================
 // PHYSICAL WATCH MEASUREMENT INGESTION
+// ========================================
 
 export async function handleIngestReading(
   db: Firestore,
@@ -1142,6 +1174,8 @@ export async function handleIngestReading(
     deviceToken,
     body
   } = params;
+
+  // VALIDATE DEVICE IDENTITY
 
   const bodyDeviceId =
     typeof body.deviceId === 'string'
@@ -1177,6 +1211,8 @@ export async function handleIngestReading(
     );
   }
 
+  // VALIDATE READING ID
+
   const readingId =
     typeof body.readingId === 'string'
       ? body.readingId.trim()
@@ -1194,6 +1230,8 @@ export async function handleIngestReading(
       'Invalid or missing readingId.'
     );
   }
+
+  // VALIDATE ACTUAL SENSOR VALUES
 
   const rawAdc = body.rawAdc;
   const baseline = body.baseline;
@@ -1235,6 +1273,8 @@ export async function handleIngestReading(
     );
   }
 
+  // VALIDATE ORIGINAL MEASUREMENT TIME
+
   const measuredAtMs =
     parseMeasuredAtMs(body);
 
@@ -1262,7 +1302,9 @@ export async function handleIngestReading(
     .collection('devices')
     .doc(deviceId);
 
+  // ======================================
   // SECURE MEASUREMENT TRANSACTION
+  // ======================================
 
   const result = await db.runTransaction(
     async tx => {
@@ -1278,6 +1320,8 @@ export async function handleIngestReading(
           'Unknown device.'
         );
       }
+
+      // VERIFY PHYSICAL WATCH CREDENTIAL
 
       if (
         device.active === false ||
@@ -1308,6 +1352,8 @@ export async function handleIngestReading(
         device.freshnessIntervalSec > 0
           ? device.freshnessIntervalSec
           : DEFAULT_FRESHNESS_SEC;
+
+      // FIND CORRECT HISTORICAL ASSIGNMENT
 
       const assignments = await tx.get(
         db.collection('assignments')
@@ -1342,6 +1388,8 @@ export async function handleIngestReading(
           );
         });
 
+      // CREATE SENSOR RECORD
+
       const record = {
 
         readingId,
@@ -1367,7 +1415,7 @@ export async function handleIngestReading(
         cadenceSec
       };
 
-      // Preserve unassigned readings.
+      // PRESERVE UNASSIGNED MEASUREMENTS
 
       if (matches.length !== 1) {
 
@@ -1403,6 +1451,8 @@ export async function handleIngestReading(
         };
       }
 
+      // IDENTIFY WORKER ASSIGNMENT
+
       const assignmentDoc =
         matches[0];
 
@@ -1430,7 +1480,7 @@ export async function handleIngestReading(
         tx.get(liveRef)
       ]);
 
-      // Prevent duplicate measurements.
+      // PREVENT DUPLICATE MEASUREMENTS
 
       if (existing.exists) {
 
@@ -1445,6 +1495,8 @@ export async function handleIngestReading(
           freshnessIntervalSec
         };
       }
+
+      // CREATE WORKER-SPECIFIC RECORD
 
       const assignedRecord = {
 
@@ -1463,15 +1515,61 @@ export async function handleIngestReading(
             : null
       };
 
+      // ==================================
+      // PREPARE AUTOMATIC AGGREGATE UPDATE
+      // ==================================
+      //
+      // All transaction reads happen
+      // before measurement writes.
+      //
+      // Duplicate readings do not enter
+      // the aggregation process.
+      //
+
+      const writeAggregate =
+        await prepareAggregateUpdate(
+
+          tx,
+
+          assignmentDoc.ref,
+
+          {
+
+            measuredAtMs,
+
+            rawAdc,
+
+            baseline,
+
+            level
+          },
+
+          assignedRecord.workerId,
+
+          assignedRecord.workerUid
+        );
+
+      // ==================================
+      // SAVE ORIGINAL SENSOR READING
+      // ==================================
+
       tx.create(
         measurementRef,
         assignedRecord
       );
 
+      // ==================================
+      // SAVE HOURLY AND DAILY AGGREGATES
+      // ==================================
+
+      writeAggregate();
+
+      // ==================================
+      // UPDATE CURRENT LIVE READING
+      // ==================================
+
       const previous =
         live.data()?.measuredAt;
-
-      // Update only the active assignment.
 
       if (
         assignment.effectiveTo == null &&
@@ -1506,7 +1604,9 @@ export async function handleIngestReading(
     }
   );
 
-  // Acknowledge unassigned sensor data.
+  // ======================================
+  // ACKNOWLEDGE UNASSIGNED SENSOR DATA
+  // ======================================
 
   if (result.assignmentId === null) {
 
@@ -1522,7 +1622,9 @@ export async function handleIngestReading(
     };
   }
 
-  // UPDATE MORNING AND AFTERNOON SHIFTS
+  // ======================================
+  // UPDATE BOTH WORKING SHIFTS
+  // ======================================
 
   const affectedShiftDates =
     getAffectedShiftDatesIst(
@@ -1544,7 +1646,9 @@ export async function handleIngestReading(
     );
   }
 
+  // ======================================
   // UPDATE ALERT HISTORY
+  // ======================================
 
   await recomputeAssignmentAlerts(
 
@@ -1561,7 +1665,9 @@ export async function handleIngestReading(
     ) * 1000
   );
 
-  // SUCCESS RESPONSE
+  // ======================================
+  // SUCCESS RESPONSE TO PHYSICAL WATCH
+  // ======================================
 
   return {
 
