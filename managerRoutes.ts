@@ -144,7 +144,7 @@ export async function registerWorker(
   if (existingWorker.exists) {
     throw new HandlerError(
       409,
-      'already-exists',
+     'conflict',
       'Worker ID already registered.'
     );
   }
