@@ -3,7 +3,9 @@ import * as crypto from 'crypto';
 import {
   FieldValue,
   Firestore,
-  Timestamp
+  Timestamp,
+  DocumentReference,
+  Transaction
 } from 'firebase-admin/firestore';
 
 import {
@@ -33,20 +35,15 @@ import {
   prepareAggregateUpdate
 } from './hourlyAggregates';
 
-// ========================================
 // CONFIGURATION
-// ========================================
 
 const MIN_VALID_EPOCH_MS = Date.UTC(2024, 0, 1);
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_FRESHNESS_SEC = 120;
 
-// ========================================
 // ERROR HANDLING
-// ========================================
 
 export class HandlerError extends Error {
-
   constructor(
     public readonly statusCode: number,
     public readonly errorCode:
@@ -58,14 +55,11 @@ export class HandlerError extends Error {
       | 'conflict',
     message: string
   ) {
-
     super(message);
   }
 }
 
-// ========================================
 // PAIRING INPUT
-// ========================================
 
 interface ParsedPairingInput {
   deviceId: string;
@@ -80,28 +74,22 @@ export function parsePairingInput(
     typeof data.qrPayload === 'string' &&
     data.qrPayload.trim().length > 0
   ) {
-
     const raw = data.qrPayload.trim();
 
     if (raw.startsWith('{')) {
-
       try {
-
         const parsed = JSON.parse(raw) as Record<string, unknown>;
 
         if (
           typeof parsed.deviceId === 'string' &&
           typeof parsed.code === 'string'
         ) {
-
           return {
             deviceId: parsed.deviceId.trim(),
             pairingCode: parsed.code.trim()
           };
         }
-
       } catch {
-
         throw new HandlerError(
           400,
           'invalid-argument',
@@ -111,9 +99,7 @@ export function parsePairingInput(
     }
 
     if (raw.startsWith('h2swatch://')) {
-
       try {
-
         const u = new URL(raw);
 
         const deviceId =
@@ -123,15 +109,12 @@ export function parsePairingInput(
           u.searchParams.get('code')?.trim() ?? '';
 
         if (deviceId && code) {
-
           return {
             deviceId,
             pairingCode: code
           };
         }
-
       } catch {
-
         throw new HandlerError(
           400,
           'invalid-argument',
@@ -147,7 +130,6 @@ export function parsePairingInput(
       parts[0].trim() &&
       parts[1].trim()
     ) {
-
       return {
         deviceId: parts[0].trim(),
         pairingCode: parts[1].trim()
@@ -172,7 +154,6 @@ export function parsePairingInput(
       : '';
 
   if (!deviceId || !pairingCode) {
-
     throw new HandlerError(
       400,
       'invalid-argument',
@@ -186,9 +167,7 @@ export function parsePairingInput(
   };
 }
 
-// ========================================
-// PARSE MEASUREMENT TIMESTAMP
-// ========================================
+// MEASUREMENT TIMESTAMP
 
 function parseMeasuredAtMs(
   body: Record<string, unknown>
@@ -198,7 +177,6 @@ function parseMeasuredAtMs(
     typeof body.measuredAtMs === 'number' &&
     Number.isFinite(body.measuredAtMs)
   ) {
-
     return Math.trunc(body.measuredAtMs);
   }
 
@@ -206,9 +184,7 @@ function parseMeasuredAtMs(
     typeof body.measuredAt === 'string' &&
     body.measuredAt.trim().length > 0
   ) {
-
-    const parsed =
-      Date.parse(body.measuredAt.trim());
+    const parsed = Date.parse(body.measuredAt.trim());
 
     if (!Number.isNaN(parsed)) {
       return parsed;
@@ -218,9 +194,7 @@ function parseMeasuredAtMs(
   return null;
 }
 
-// ========================================
-// MORNING AND AFTERNOON SHIFT STORAGE
-// ========================================
+// OPTIMIZED MORNING AND AFTERNOON SHIFT STORAGE
 
 async function recomputeShiftAndHours(
   db: Firestore,
@@ -278,7 +252,10 @@ async function recomputeShiftAndHours(
 
     if (!assignment) return;
 
-    const snap = await tx.get(query);
+    const [snap, previousShift] = await Promise.all([
+      tx.get(query),
+      tx.get(shiftRef)
+    ]);
 
     const samples: ShiftSample[] = [];
 
@@ -338,7 +315,6 @@ async function recomputeShiftAndHours(
           : DEFAULT_CADENCE_SEC;
 
       samples.push({
-
         readingId:
           String(d.readingId ?? doc.id),
 
@@ -383,9 +359,43 @@ async function recomputeShiftAndHours(
         ? summary.morning
         : summary.afternoon;
 
+    const ownership = {
+      workerId: assignment.workerId ?? null,
+      workerUid: assignment.activeUid ?? null
+    };
+
+    const digest = (value: unknown) =>
+      crypto
+        .createHash('sha256')
+        .update(JSON.stringify(value))
+        .digest('hex');
+
+    const previous =
+      previousShift.data();
+
+    const summaryDigest =
+      digest({ summary, ownership });
+
+    const hourDigests: Record<string, string> = {};
+
+    for (const hour of summary.hours) {
+      hourDigests[hour.hourKey] =
+        digest({ hour, ownership });
+    }
+
+    // DO NOT WRITE AN UNCHANGED SUMMARY
+
+    if (previous?.summaryDigest === summaryDigest) {
+      return;
+    }
+
     tx.set(shiftRef, {
 
       ...summary,
+
+      summaryDigest,
+
+      hourDigests,
 
       assignmentId,
 
@@ -415,9 +425,16 @@ async function recomputeShiftAndHours(
       updatedAt: now
     });
 
-    // SAVE ALL SEVEN WORKING HOURS
+    // WRITE ONLY CHANGED HOURLY DOCUMENTS
 
     for (const hour of summary.hours) {
+
+      if (
+        previous?.hourDigests?.[hour.hourKey] ===
+        hourDigests[hour.hourKey]
+      ) {
+        continue;
+      }
 
       const hourRef = shiftRef
         .collection('hours')
@@ -458,9 +475,7 @@ async function recomputeShiftAndHours(
   });
 }
 
-// ========================================
-// RECOMPUTE ASSIGNMENT ALERTS
-// ========================================
+// HISTORICAL ALERT RECONSTRUCTION
 
 async function recomputeAssignmentAlerts(
   db: Firestore,
@@ -587,11 +602,8 @@ async function recomputeAssignmentAlerts(
           : null;
 
       relativeReadings.push({
-
         measuredAtMs,
-
         delta,
-
         level: d.level
       });
     }
@@ -617,11 +629,8 @@ async function recomputeAssignmentAlerts(
 
       const matchingReadings =
         relativeReadings.filter(r =>
-
           r.measuredAtMs >= ev.startedAtMs &&
-
           r.measuredAtMs <= ev.lastElevatedAtMs &&
-
           r.level > 0
         );
 
@@ -652,7 +661,6 @@ async function recomputeAssignmentAlerts(
           endedAtMs > effectiveTo
         )
       ) {
-
         endedAtMs = effectiveTo;
       }
 
@@ -715,9 +723,265 @@ async function recomputeAssignmentAlerts(
   });
 }
 
-// ========================================
+// INCREMENTAL ALERT PROCESSING
+
+async function prepareIncrementalAlert(
+  tx: Transaction,
+  assignmentRef: DocumentReference,
+  reading: {
+    readingId: string;
+    measuredAtMs: number;
+    rawAdc: number;
+    baseline: number;
+    level: number;
+    workerId: string | null;
+    workerUid: string | null;
+  },
+  assignmentEnded: boolean,
+  maxGapMs: number
+): Promise<{
+  rebuild: boolean;
+  write: () => void;
+}> {
+
+  const noWrite = () => {};
+
+  const fallback = {
+    rebuild: true,
+    write: noWrite
+  };
+
+  if (assignmentEnded) {
+    return fallback;
+  }
+
+  const previousSnapshot = await tx.get(
+    assignmentRef
+      .collection('measurements')
+      .orderBy('measuredAt', 'desc')
+      .limit(1)
+  );
+
+  const previous =
+    previousSnapshot.docs[0]?.data();
+
+  let continues = false;
+
+  if (previous) {
+
+    if (
+      !(previous.measuredAt instanceof Timestamp) ||
+      typeof previous.level !== 'number' ||
+      (
+        typeof previous.workerUid === 'string' &&
+        previous.workerUid !== reading.workerUid
+      ) ||
+      (
+        typeof previous.workerId === 'string' &&
+        previous.workerId !== reading.workerId
+      )
+    ) {
+      return fallback;
+    }
+
+    const gap =
+      reading.measuredAtMs -
+      previous.measuredAt.toMillis();
+
+    // OUT-OF-ORDER READINGS REQUIRE RECONSTRUCTION
+
+    if (gap <= 0) {
+      return fallback;
+    }
+
+    continues =
+      previous.level >= 2 &&
+      gap <= maxGapMs;
+  }
+
+  const alerts =
+    assignmentRef.collection('alerts');
+
+  const delta = Math.max(
+    0,
+    reading.rawAdc - reading.baseline
+  );
+
+  const time = Timestamp.fromMillis(
+    reading.measuredAtMs
+  );
+
+  if (continues) {
+
+    const latest = await tx.get(
+      alerts
+        .orderBy('startedAt', 'desc')
+        .limit(1)
+    );
+
+    const doc = latest.docs[0];
+
+    const event = doc?.data();
+
+    if (
+      !doc ||
+      !event ||
+      event.status !== 'active_or_unknown' ||
+      event.endedAt != null ||
+      !(event.lastElevatedAt instanceof Timestamp) ||
+      event.lastElevatedAt.toMillis() !==
+        previous!.measuredAt.toMillis() ||
+      typeof event.sampleCount !== 'number' ||
+      typeof event.peakAdc !== 'number' ||
+      typeof event.highestLevel !== 'number' ||
+      (
+        typeof event.workerUid === 'string' &&
+        event.workerUid !== reading.workerUid
+      ) ||
+      (
+        typeof event.workerId === 'string' &&
+        event.workerId !== reading.workerId
+      )
+    ) {
+      return fallback;
+    }
+
+    // END EXISTING ALERT
+
+    if (reading.level < 2) {
+
+      return {
+        rebuild: false,
+
+        write: () => {
+          tx.update(doc.ref, {
+
+            endedAt: time,
+
+            status: 'ended',
+
+            updatedAt:
+              FieldValue.serverTimestamp()
+          });
+        }
+      };
+    }
+
+    // UPDATE EXISTING ALERT
+
+    const newPeak =
+      reading.rawAdc > event.peakAdc;
+
+    return {
+
+      rebuild: false,
+
+      write: () => {
+
+        tx.update(doc.ref, {
+
+          highestLevel:
+            Math.max(
+              event.highestLevel,
+              reading.level
+            ),
+
+          peakAdc:
+            Math.max(
+              event.peakAdc,
+              reading.rawAdc
+            ),
+
+          peakDelta:
+            Math.max(
+              typeof event.peakDelta === 'number'
+                ? event.peakDelta
+                : 0,
+              delta
+            ),
+
+          peakAt:
+            newPeak
+              ? time
+              : event.peakAt,
+
+          lastElevatedAt: time,
+
+          sampleCount:
+            event.sampleCount + 1,
+
+          updatedAt:
+            FieldValue.serverTimestamp()
+        });
+      }
+    };
+  }
+
+  // NORMAL READING
+
+  if (reading.level < 2) {
+
+    return {
+      rebuild: false,
+      write: noWrite
+    };
+  }
+
+  // CREATE NEW ALERT
+
+  return {
+
+    rebuild: false,
+
+    write: () => {
+
+      tx.set(
+        alerts.doc(reading.readingId),
+        {
+
+          alertId:
+            reading.readingId,
+
+          assignmentId:
+            assignmentRef.id,
+
+          workerId:
+            reading.workerId,
+
+          workerUid:
+            reading.workerUid,
+
+          startedAt: time,
+
+          endedAt: null,
+
+          highestLevel:
+            reading.level,
+
+          peakAdc:
+            reading.rawAdc,
+
+          peakDelta: delta,
+
+          triggerDelta: delta,
+
+          peakAt: time,
+
+          lastElevatedAt: time,
+
+          sampleCount: 1,
+
+          status: 'active_or_unknown',
+
+          updatedAt:
+            FieldValue.serverTimestamp()
+        }
+      );
+    }
+  };
+}
+
 // LEGACY WATCH PAIRING
-// ========================================
 
 export async function handlePairWatch(
   db: Firestore,
@@ -947,9 +1211,7 @@ export async function handlePairWatch(
   };
 }
 
-// ========================================
 // LEGACY WATCH RECOVERY
-// ========================================
 
 export async function handleRecoverWatch(
   db: Firestore,
@@ -1156,9 +1418,7 @@ export async function handleRecoverWatch(
   };
 }
 
-// ========================================
 // PHYSICAL WATCH MEASUREMENT INGESTION
-// ========================================
 
 export async function handleIngestReading(
   db: Firestore,
@@ -1175,7 +1435,7 @@ export async function handleIngestReading(
     body
   } = params;
 
-  // VALIDATE DEVICE IDENTITY
+  // VERIFY DEVICE ID
 
   const bodyDeviceId =
     typeof body.deviceId === 'string'
@@ -1211,7 +1471,7 @@ export async function handleIngestReading(
     );
   }
 
-  // VALIDATE READING ID
+  // VERIFY READING ID
 
   const readingId =
     typeof body.readingId === 'string'
@@ -1231,10 +1491,12 @@ export async function handleIngestReading(
     );
   }
 
-  // VALIDATE ACTUAL SENSOR VALUES
+  // VERIFY SENSOR DATA
 
   const rawAdc = body.rawAdc;
+
   const baseline = body.baseline;
+
   const level = body.level;
 
   if (
@@ -1273,7 +1535,7 @@ export async function handleIngestReading(
     );
   }
 
-  // VALIDATE ORIGINAL MEASUREMENT TIME
+  // VERIFY MEASUREMENT TIME
 
   const measuredAtMs =
     parseMeasuredAtMs(body);
@@ -1302,9 +1564,7 @@ export async function handleIngestReading(
     .collection('devices')
     .doc(deviceId);
 
-  // ======================================
-  // SECURE MEASUREMENT TRANSACTION
-  // ======================================
+  // SECURE FIREBASE TRANSACTION
 
   const result = await db.runTransaction(
     async tx => {
@@ -1321,7 +1581,7 @@ export async function handleIngestReading(
         );
       }
 
-      // VERIFY PHYSICAL WATCH CREDENTIAL
+      // VERIFY UPLOAD TOKEN
 
       if (
         device.active === false ||
@@ -1353,7 +1613,7 @@ export async function handleIngestReading(
           ? device.freshnessIntervalSec
           : DEFAULT_FRESHNESS_SEC;
 
-      // FIND CORRECT HISTORICAL ASSIGNMENT
+      // FIND CORRECT WORKER ASSIGNMENT
 
       const assignments = await tx.get(
         db.collection('assignments')
@@ -1379,7 +1639,6 @@ export async function handleIngestReading(
 
             (
               to == null ||
-
               (
                 to instanceof Timestamp &&
                 measuredAtMs < to.toMillis()
@@ -1388,7 +1647,7 @@ export async function handleIngestReading(
           );
         });
 
-      // CREATE SENSOR RECORD
+      // ORIGINAL SENSOR RECORD
 
       const record = {
 
@@ -1415,7 +1674,7 @@ export async function handleIngestReading(
         cadenceSec
       };
 
-      // PRESERVE UNASSIGNED MEASUREMENTS
+      // PRESERVE UNASSIGNED READINGS
 
       if (matches.length !== 1) {
 
@@ -1445,13 +1704,15 @@ export async function handleIngestReading(
 
           duplicate: existing.exists,
 
+          rebuildAlerts: false,
+
           cadenceSec,
 
           freshnessIntervalSec
         };
       }
 
-      // IDENTIFY WORKER ASSIGNMENT
+      // ASSIGNED WORKER
 
       const assignmentDoc =
         matches[0];
@@ -1480,7 +1741,7 @@ export async function handleIngestReading(
         tx.get(liveRef)
       ]);
 
-      // PREVENT DUPLICATE MEASUREMENTS
+      // PREVENT DUPLICATE MEASUREMENT COUNTS
 
       if (existing.exists) {
 
@@ -1490,13 +1751,16 @@ export async function handleIngestReading(
 
           duplicate: true,
 
+          rebuildAlerts:
+            existing.data()?.alertRebuildPending === true,
+
           cadenceSec,
 
           freshnessIntervalSec
         };
       }
 
-      // CREATE WORKER-SPECIFIC RECORD
+      // WORKER-SPECIFIC MEASUREMENT
 
       const assignedRecord = {
 
@@ -1515,16 +1779,7 @@ export async function handleIngestReading(
             : null
       };
 
-      // ==================================
-      // PREPARE AUTOMATIC AGGREGATE UPDATE
-      // ==================================
-      //
-      // All transaction reads happen
-      // before measurement writes.
-      //
-      // Duplicate readings do not enter
-      // the aggregation process.
-      //
+      // PREPARE DAILY AND HOURLY AGGREGATES
 
       const writeAggregate =
         await prepareAggregateUpdate(
@@ -1534,13 +1789,9 @@ export async function handleIngestReading(
           assignmentDoc.ref,
 
           {
-
             measuredAtMs,
-
             rawAdc,
-
             baseline,
-
             level
           },
 
@@ -1549,24 +1800,60 @@ export async function handleIngestReading(
           assignedRecord.workerUid
         );
 
-      // ==================================
-      // SAVE ORIGINAL SENSOR READING
-      // ==================================
+      // PREPARE INCREMENTAL ALERT UPDATE
+
+      const alertUpdate =
+        await prepareIncrementalAlert(
+
+          tx,
+
+          assignmentDoc.ref,
+
+          {
+
+            readingId,
+
+            measuredAtMs,
+
+            rawAdc,
+
+            baseline,
+
+            level,
+
+            workerId:
+              assignedRecord.workerId,
+
+            workerUid:
+              assignedRecord.workerUid
+          },
+
+          assignment.effectiveTo != null,
+
+          Math.max(
+            freshnessIntervalSec,
+            cadenceSec * 2
+          ) * 1000
+        );
+
+      // SAVE ORIGINAL MEASUREMENT
 
       tx.create(
         measurementRef,
-        assignedRecord
+        {
+          ...assignedRecord,
+          alertRebuildPending:
+            alertUpdate.rebuild
+        }
       );
 
-      // ==================================
-      // SAVE HOURLY AND DAILY AGGREGATES
-      // ==================================
+      // SAVE ALERT AND AGGREGATE
+
+      alertUpdate.write();
 
       writeAggregate();
 
-      // ==================================
-      // UPDATE CURRENT LIVE READING
-      // ==================================
+      // UPDATE LIVE READING
 
       const previous =
         live.data()?.measuredAt;
@@ -1597,6 +1884,9 @@ export async function handleIngestReading(
 
         duplicate: false,
 
+        rebuildAlerts:
+          alertUpdate.rebuild,
+
         cadenceSec,
 
         freshnessIntervalSec
@@ -1604,9 +1894,7 @@ export async function handleIngestReading(
     }
   );
 
-  // ======================================
-  // ACKNOWLEDGE UNASSIGNED SENSOR DATA
-  // ======================================
+  // RETURN UNASSIGNED MEASUREMENT RESULT
 
   if (result.assignmentId === null) {
 
@@ -1622,13 +1910,13 @@ export async function handleIngestReading(
     };
   }
 
-  // ======================================
-  // UPDATE BOTH WORKING SHIFTS
-  // ======================================
+  // UPDATE MORNING AND AFTERNOON SHIFT SUMMARIES
 
   const affectedShiftDates =
     getAffectedShiftDatesIst(
+
       measuredAtMs,
+
       result.cadenceSec
     );
 
@@ -1646,28 +1934,33 @@ export async function handleIngestReading(
     );
   }
 
-  // ======================================
-  // UPDATE ALERT HISTORY
-  // ======================================
+  // REBUILD HISTORICAL ALERTS ONLY WHEN NECESSARY
 
-  await recomputeAssignmentAlerts(
+  if (result.rebuildAlerts) {
 
-    db,
+    await recomputeAssignmentAlerts(
 
-    result.assignmentId,
+      db,
 
-    Math.max(
+      result.assignmentId,
 
-      result.freshnessIntervalSec,
+      Math.max(
+        result.freshnessIntervalSec,
+        result.cadenceSec * 2
+      ) * 1000
+    );
 
-      result.cadenceSec * 2
+    await db
+      .collection('assignments')
+      .doc(result.assignmentId)
+      .collection('measurements')
+      .doc(readingId)
+      .update({
+        alertRebuildPending: false
+      });
+  }
 
-    ) * 1000
-  );
-
-  // ======================================
-  // SUCCESS RESPONSE TO PHYSICAL WATCH
-  // ======================================
+  // RETURN SUCCESS TO PHYSICAL WATCH
 
   return {
 
