@@ -1,4 +1,5 @@
 import * as http from 'http';
+
 import {
   cert,
   getApps,
@@ -20,6 +21,15 @@ import {
   registerWorker,
   listWorkers
 } from './managerRoutes';
+
+import {
+  loginWorker,
+  getWorkerProfile,
+  getWorkerAssignment,
+  getWorkerLive,
+  getWorkerHistory,
+  getWorkerAlerts
+} from './workerRoutes';
 
 // ========================================
 // SAFE ERROR INFORMATION
@@ -71,7 +81,9 @@ function extractSafeErrorInfo(
     .trim();
 
   return {
+
     code: 'unknown',
+
     message:
       msg.length > 300
         ? `${msg.slice(0, 300)}...`
@@ -103,7 +115,9 @@ function initAdmin() {
       const parsed = JSON.parse(saJson);
 
       initializeApp({
+
         credential: cert(parsed),
+
         projectId
       });
 
@@ -116,7 +130,7 @@ function initAdmin() {
       const info = extractSafeErrorInfo(err);
 
       console.error(
-        `[standaloneServer] operation=initAdmin code=${info.code} message=${info.message}`
+        `[standaloneServer] operation=initAdmin code=${info.code}`
       );
 
       throw err;
@@ -125,7 +139,7 @@ function initAdmin() {
   } else {
 
     console.warn(
-      `[standaloneServer] operation=initAdmin mode=default_credentials project=${projectId} hasServiceAccountJson=${saJson.length > 0}`
+      `[standaloneServer] operation=initAdmin mode=default_credentials project=${projectId}`
     );
 
     initializeApp({ projectId });
@@ -180,7 +194,8 @@ async function readJsonBody(
     const parsed = JSON.parse(raw);
 
     return typeof parsed === 'object' &&
-      parsed !== null
+      parsed !== null &&
+      !Array.isArray(parsed)
       ? parsed as Record<string, unknown>
       : {};
 
@@ -199,9 +214,13 @@ async function readJsonBody(
 // ========================================
 
 function sendJson(
+
   res: http.ServerResponse,
+
   status: number,
+
   payload: unknown
+
 ) {
 
   res.writeHead(status, {
@@ -223,10 +242,63 @@ function sendJson(
   });
 
   res.end(
+
     status === 204
+
       ? undefined
+
       : JSON.stringify(payload)
   );
+}
+
+// ========================================
+// HANDLE API ERRORS
+// ========================================
+
+function sendApiError(
+
+  res: http.ServerResponse,
+
+  err: unknown,
+
+  operation: string
+
+) {
+
+  if (err instanceof HandlerError) {
+
+    sendJson(res, err.statusCode, {
+
+      ok: false,
+
+      error: {
+
+        status: err.errorCode,
+
+        message: err.message
+      }
+    });
+
+    return;
+  }
+
+  const info = extractSafeErrorInfo(err);
+
+  console.error(
+    `[standaloneServer] operation=${operation} code=${info.code}`
+  );
+
+  sendJson(res, 500, {
+
+    ok: false,
+
+    error: {
+
+      status: 'internal',
+
+      message: 'Internal server error.'
+    }
+  });
 }
 
 // ========================================
@@ -234,7 +306,9 @@ function sendJson(
 // ========================================
 
 async function verifyBearerUid(
+
   req: http.IncomingMessage
+
 ): Promise<string> {
 
   const authHeader =
@@ -267,7 +341,7 @@ async function verifyBearerUid(
     const info = extractSafeErrorInfo(err);
 
     console.error(
-      `[standaloneServer] operation=verifyBearerUid code=${info.code} message=${info.message}`
+      `[standaloneServer] operation=verifyBearerUid code=${info.code}`
     );
 
     throw new HandlerError(
@@ -283,8 +357,11 @@ async function verifyBearerUid(
 // ========================================
 
 let publicLiveCache: {
+
   expiresAt: number;
+
   payload: unknown;
+
 } | null = null;
 
 let publicLivePending:
@@ -313,7 +390,9 @@ async function getPublicLiveData(): Promise<unknown> {
   }
 
   const assignmentRef = db
+
     .collection('assignments')
+
     .doc(assignmentId);
 
   const assignmentSnapshot =
@@ -333,8 +412,11 @@ async function getPublicLiveData(): Promise<unknown> {
   }
 
   const snapshot = await assignmentRef
+
     .collection('live')
+
     .doc('current')
+
     .get();
 
   const data = snapshot.data();
@@ -342,14 +424,19 @@ async function getPublicLiveData(): Promise<unknown> {
   if (!data) {
 
     return {
+
       ok: true,
+
       status: 'waiting',
+
       reading: null
     };
   }
 
   const rawAdc = data.rawAdc;
+
   const baseline = data.baseline;
+
   const level = data.level;
 
   if (
@@ -383,10 +470,15 @@ async function getPublicLiveData(): Promise<unknown> {
   }
 
   const freshnessSec =
+
     typeof data.freshnessIntervalSec === 'number' &&
+
     Number.isFinite(data.freshnessIntervalSec) &&
+
     data.freshnessIntervalSec > 0
+
       ? data.freshnessIntervalSec
+
       : 120;
 
   return {
@@ -462,7 +554,9 @@ async function getCachedPublicLiveData(): Promise<unknown> {
 // ========================================
 
 function refreshPublicStatus(
+
   payload: unknown
+
 ): unknown {
 
   const result = payload as {
@@ -489,8 +583,11 @@ function refreshPublicStatus(
     Date.now() - result.reading.measuredAtMs;
 
   const online =
+
     ageMs >= 0 &&
-    ageMs <= result.reading.freshnessIntervalSec * 1000;
+
+    ageMs <=
+      result.reading.freshnessIntervalSec * 1000;
 
   return {
 
@@ -511,6 +608,7 @@ const server = http.createServer(
     if (req.method === 'OPTIONS') {
 
       sendJson(res, 204, {});
+
       return;
     }
 
@@ -551,8 +649,11 @@ const server = http.createServer(
           await getCachedPublicLiveData();
 
         sendJson(
+
           res,
+
           200,
+
           refreshPublicStatus(payload)
         );
 
@@ -562,7 +663,7 @@ const server = http.createServer(
           extractSafeErrorInfo(err);
 
         console.error(
-          `[standaloneServer] operation=publicLive code=${info.code} message=${info.message}`
+          `[standaloneServer] operation=publicLive code=${info.code}`
         );
 
         sendJson(res, 503, {
@@ -592,7 +693,9 @@ const server = http.createServer(
       try {
 
         const uid = await requireManager(
+
           auth,
+
           req.headers.authorization ?? ''
         );
 
@@ -601,6 +704,8 @@ const server = http.createServer(
 
         sendJson(res, 200, {
 
+          ok: true,
+
           manager: {
 
             uid: user.uid,
@@ -608,8 +713,11 @@ const server = http.createServer(
             email: user.email ?? '',
 
             displayName:
+
               user.displayName ??
+
               user.email ??
+
               'Company Manager',
 
             role: 'manager',
@@ -618,8 +726,11 @@ const server = http.createServer(
               'server_allowlist',
 
             projectId:
+
               process.env.FIREBASE_PROJECT_ID ||
+
               process.env.GCLOUD_PROJECT ||
+
               'h2sapp-eb2fb'
           }
         });
@@ -629,6 +740,8 @@ const server = http.createServer(
         if (err instanceof HandlerError) {
 
           sendJson(res, err.statusCode, {
+
+            ok: false,
 
             error: err.message,
 
@@ -643,6 +756,8 @@ const server = http.createServer(
         );
 
         sendJson(res, 500, {
+
+          ok: false,
 
           error: 'Manager session unavailable.',
 
@@ -669,8 +784,11 @@ const server = http.createServer(
         if (req.method === 'GET') {
 
           const result = await listWorkers(
+
             db,
+
             auth,
+
             authorization
           );
 
@@ -686,17 +804,16 @@ const server = http.createServer(
           const body =
             await readJsonBody(req);
 
-          const result =
-            await registerWorker(
+          const result = await registerWorker(
 
-              db,
+            db,
 
-              auth,
+            auth,
 
-              authorization,
+            authorization,
 
-              body
-            );
+            body
+          );
 
           sendJson(res, 201, result);
 
@@ -710,29 +827,222 @@ const server = http.createServer(
 
       } catch (err) {
 
-        if (err instanceof HandlerError) {
+        sendApiError(
 
-          sendJson(res, err.statusCode, {
+          res,
 
-            error: {
+          err,
 
-              status: err.errorCode,
+          'managerWorkers'
+        );
+      }
 
-              message: err.message
-            }
-          });
+      return;
+    }
+
+    // ====================================
+    // WORKER MONITORING APIs
+    // ====================================
+
+    if (path.startsWith('/api/worker/')) {
+
+      try {
+
+        const authorization =
+          req.headers.authorization ?? '';
+
+        const url = new URL(
+
+          req.url ?? '/',
+
+          'http://localhost'
+        );
+
+        // ==================================
+        // WORKER LOGIN
+        // ==================================
+
+        if (
+          req.method === 'POST' &&
+          path === '/api/worker/login'
+        ) {
+
+          const body =
+            await readJsonBody(req);
+
+          const result = await loginWorker(
+
+            db,
+
+            auth,
+
+            body
+          );
+
+          sendJson(res, 200, result);
 
           return;
         }
 
-        console.error(
-          'Manager worker API failed.'
-        );
+        // ==================================
+        // WORKER SESSION AND PROFILE
+        // ==================================
 
-        sendJson(res, 500, {
+        if (
+          req.method === 'GET' &&
+          (
+            path === '/api/worker/session' ||
+            path === '/api/worker/profile'
+          )
+        ) {
 
-          error: 'Worker operation failed.'
+          const result = await getWorkerProfile(
+
+            db,
+
+            auth,
+
+            authorization
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // ==================================
+        // WORKER WATCH ASSIGNMENT
+        // ==================================
+
+        if (
+          req.method === 'GET' &&
+          path === '/api/worker/assignment'
+        ) {
+
+          const result = await getWorkerAssignment(
+
+            db,
+
+            auth,
+
+            authorization
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // ==================================
+        // WORKER LIVE MONITORING
+        // ==================================
+
+        if (
+          req.method === 'GET' &&
+          path === '/api/worker/live'
+        ) {
+
+          const result = await getWorkerLive(
+
+            db,
+
+            auth,
+
+            authorization
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // ==================================
+        // WORKER HISTORICAL MEASUREMENTS
+        // ==================================
+
+        if (
+          req.method === 'GET' &&
+          path === '/api/worker/history'
+        ) {
+
+          const fromDate =
+
+            url.searchParams.get('fromDate') ??
+
+            url.searchParams.get('from') ??
+
+            '';
+
+          const toDate =
+
+            url.searchParams.get('toDate') ??
+
+            url.searchParams.get('to') ??
+
+            '';
+
+          const result = await getWorkerHistory(
+
+            db,
+
+            auth,
+
+            authorization,
+
+            fromDate,
+
+            toDate
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // ==================================
+        // WORKER ALERT HISTORY
+        // ==================================
+
+        if (
+          req.method === 'GET' &&
+          path === '/api/worker/alerts'
+        ) {
+
+          const result = await getWorkerAlerts(
+
+            db,
+
+            auth,
+
+            authorization
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // ==================================
+        // UNKNOWN WORKER ENDPOINT
+        // ==================================
+
+        sendJson(res, 404, {
+
+          ok: false,
+
+          error: 'Worker endpoint not found.'
         });
+
+      } catch (err) {
+
+        sendApiError(
+
+          res,
+
+          err,
+
+          'workerAPI'
+        );
       }
 
       return;
@@ -769,19 +1079,28 @@ const server = http.createServer(
       if (path === '/ingestReading') {
 
         const authHeader = String(
+
           req.headers.authorization ?? ''
         );
 
         const bearerToken = authHeader
+
           .toLowerCase()
+
           .startsWith('bearer ')
+
             ? authHeader.slice(7).trim()
+
             : '';
 
         const deviceToken =
+
           bearerToken ||
+
           String(
+
             req.headers['x-device-token'] ?? ''
+
           ).trim();
 
         operation =
@@ -795,8 +1114,11 @@ const server = http.createServer(
             {
 
               headerDeviceId:
+
                 typeof req.headers['x-device-id'] === 'string'
+
                   ? req.headers['x-device-id']
+
                   : undefined,
 
               deviceToken,
@@ -823,9 +1145,13 @@ const server = http.createServer(
           await verifyBearerUid(req);
 
         const data =
+
           typeof body.data === 'object' &&
+
           body.data !== null
+
             ? body.data as Record<string, unknown>
+
             : body;
 
         operation =
@@ -833,8 +1159,11 @@ const server = http.createServer(
 
         const result =
           await handlePairWatch(
+
             db,
+
             uid,
+
             data
           );
 
@@ -856,9 +1185,13 @@ const server = http.createServer(
           await verifyBearerUid(req);
 
         const data =
+
           typeof body.data === 'object' &&
+
           body.data !== null
+
             ? body.data as Record<string, unknown>
+
             : body;
 
         operation =
@@ -866,8 +1199,11 @@ const server = http.createServer(
 
         const result =
           await handleRecoverWatch(
+
             db,
+
             uid,
+
             data
           );
 
@@ -887,37 +1223,14 @@ const server = http.createServer(
 
     } catch (err) {
 
-      if (err instanceof HandlerError) {
+      sendApiError(
 
-        sendJson(res, err.statusCode, {
+        res,
 
-          error: {
+        err,
 
-            status: err.errorCode,
-
-            message: err.message
-          }
-        });
-
-        return;
-      }
-
-      const info =
-        extractSafeErrorInfo(err);
-
-      console.error(
-        `[standaloneServer] operation="${operation}" code=${info.code} message=${info.message}`
+        operation
       );
-
-      sendJson(res, 500, {
-
-        error: {
-
-          status: 'internal',
-
-          message: 'Internal server error.'
-        }
-      });
     }
   }
 );
@@ -927,6 +1240,7 @@ const server = http.createServer(
 // ========================================
 
 const PORT = Number(
+
   process.env.PORT || 8081
 );
 
@@ -943,6 +1257,10 @@ server.listen(
     );
 
     console.log(
+      'Firebase project: h2sapp-eb2fb'
+    );
+
+    console.log(
       'Public live monitoring: /api/public/live'
     );
 
@@ -952,6 +1270,34 @@ server.listen(
 
     console.log(
       'Manager worker management: /api/manager/workers'
+    );
+
+    console.log(
+      'Worker login: /api/worker/login'
+    );
+
+    console.log(
+      'Worker session: /api/worker/session'
+    );
+
+    console.log(
+      'Worker profile: /api/worker/profile'
+    );
+
+    console.log(
+      'Worker assignment: /api/worker/assignment'
+    );
+
+    console.log(
+      'Worker live monitoring: /api/worker/live'
+    );
+
+    console.log(
+      'Worker history: /api/worker/history'
+    );
+
+    console.log(
+      'Worker alerts: /api/worker/alerts'
     );
   }
 );
