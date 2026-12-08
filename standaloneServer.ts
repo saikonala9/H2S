@@ -4,6 +4,7 @@ import {
   getApps,
   initializeApp
 } from 'firebase-admin/app';
+
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
@@ -11,10 +12,18 @@ import {
   HandlerError,
   handleIngestReading,
   handlePairWatch,
-  handleRecoverWatch,
+  handleRecoverWatch
 } from './handlers';
 
-// Extract safe error information
+import {
+  requireManager,
+  registerWorker,
+  listWorkers
+} from './managerRoutes';
+
+// ========================================
+// SAFE ERROR INFORMATION
+// ========================================
 
 function extractSafeErrorInfo(
   err: unknown
@@ -70,7 +79,9 @@ function extractSafeErrorInfo(
   };
 }
 
-// Initialize Firebase Admin
+// ========================================
+// INITIALIZE FIREBASE ADMIN
+// ========================================
 
 function initAdmin() {
 
@@ -126,7 +137,9 @@ initAdmin();
 const db = getFirestore();
 const auth = getAuth();
 
-// Read JSON request body
+// ========================================
+// READ JSON REQUEST BODY
+// ========================================
 
 async function readJsonBody(
   req: http.IncomingMessage
@@ -168,7 +181,7 @@ async function readJsonBody(
 
     return typeof parsed === 'object' &&
       parsed !== null
-      ? (parsed as Record<string, unknown>)
+      ? parsed as Record<string, unknown>
       : {};
 
   } catch {
@@ -181,7 +194,9 @@ async function readJsonBody(
   }
 }
 
-// Send JSON response
+// ========================================
+// SEND JSON RESPONSE
+// ========================================
 
 function sendJson(
   res: http.ServerResponse,
@@ -214,7 +229,9 @@ function sendJson(
   );
 }
 
-// Verify Firebase authentication
+// ========================================
+// VERIFY FIREBASE AUTHENTICATION
+// ========================================
 
 async function verifyBearerUid(
   req: http.IncomingMessage
@@ -261,18 +278,23 @@ async function verifyBearerUid(
   }
 }
 
-// Public live monitoring cache
+// ========================================
+// PUBLIC LIVE MONITORING CACHE
+// ========================================
 
 let publicLiveCache: {
   expiresAt: number;
   payload: unknown;
 } | null = null;
 
-let publicLivePending: Promise<unknown> | null = null;
+let publicLivePending:
+  Promise<unknown> | null = null;
 
 const PUBLIC_CACHE_MS = 10000;
 
-// Read approved monitoring data
+// ========================================
+// READ PUBLIC MONITORING DATA
+// ========================================
 
 async function getPublicLiveData(): Promise<unknown> {
 
@@ -284,6 +306,7 @@ async function getPublicLiveData(): Promise<unknown> {
     !assignmentId ||
     !/^[A-Za-z0-9_-]{1,128}$/.test(assignmentId)
   ) {
+
     throw new Error(
       'Public assignment not configured.'
     );
@@ -303,6 +326,7 @@ async function getPublicLiveData(): Promise<unknown> {
     !assignment ||
     assignment.effectiveTo != null
   ) {
+
     throw new Error(
       'Public assignment is unavailable.'
     );
@@ -339,6 +363,7 @@ async function getPublicLiveData(): Promise<unknown> {
     level < 0 ||
     level > 3
   ) {
+
     throw new Error(
       'Invalid stored sensor reading.'
     );
@@ -351,6 +376,7 @@ async function getPublicLiveData(): Promise<unknown> {
     typeof measuredAtMs !== 'number' ||
     !Number.isFinite(measuredAtMs)
   ) {
+
     throw new Error(
       'Invalid measurement timestamp.'
     );
@@ -389,7 +415,9 @@ async function getPublicLiveData(): Promise<unknown> {
   };
 }
 
-// Cache public requests
+// ========================================
+// CACHE PUBLIC REQUESTS
+// ========================================
 
 async function getCachedPublicLiveData(): Promise<unknown> {
 
@@ -397,46 +425,63 @@ async function getCachedPublicLiveData(): Promise<unknown> {
     publicLiveCache &&
     publicLiveCache.expiresAt > Date.now()
   ) {
+
     return publicLiveCache.payload;
   }
 
   if (publicLivePending) {
+
     return publicLivePending;
   }
 
   publicLivePending = getPublicLiveData()
+
     .then((payload) => {
 
       publicLiveCache = {
-        expiresAt: Date.now() + PUBLIC_CACHE_MS,
+
+        expiresAt:
+          Date.now() + PUBLIC_CACHE_MS,
+
         payload
       };
 
       return payload;
     })
+
     .finally(() => {
+
       publicLivePending = null;
     });
 
   return publicLivePending;
 }
 
-// Calculate online or offline status
+// ========================================
+// CALCULATE WATCH CONNECTIVITY
+// ========================================
 
 function refreshPublicStatus(
   payload: unknown
 ): unknown {
 
   const result = payload as {
+
     ok: boolean;
+
     status: string;
+
     reading: {
+
       measuredAtMs: number;
+
       freshnessIntervalSec: number;
+
     } | null;
   };
 
   if (!result.reading) {
+
     return result;
   }
 
@@ -448,14 +493,19 @@ function refreshPublicStatus(
     ageMs <= result.reading.freshnessIntervalSec * 1000;
 
   return {
+
     ...result,
+
     status: online ? 'online' : 'offline'
   };
 }
 
-// Create HTTP server
+// ========================================
+// CREATE HTTP SERVER
+// ========================================
 
 const server = http.createServer(
+
   async (req, res) => {
 
     if (req.method === 'OPTIONS') {
@@ -467,7 +517,9 @@ const server = http.createServer(
     const path =
       (req.url ?? '/').split('?')[0];
 
-    // Existing health endpoint
+    // ====================================
+    // HEALTH CHECK
+    // ====================================
 
     if (
       req.method === 'GET' &&
@@ -484,7 +536,9 @@ const server = http.createServer(
       return;
     }
 
-    // Existing public live monitoring endpoint
+    // ====================================
+    // EXISTING PUBLIC LIVE API
+    // ====================================
 
     if (
       req.method === 'GET' &&
@@ -526,62 +580,36 @@ const server = http.createServer(
       return;
     }
 
-    // ========================================
-    // NEW SECURE MANAGER AUTHENTICATION
-    // ========================================
+    // ====================================
+    // MANAGER AUTHENTICATION
+    // ====================================
 
     if (
       req.method === 'GET' &&
       path === '/api/manager/session'
     ) {
 
-      const token = (
-        req.headers.authorization ?? ''
-      ).match(/^Bearer\s+(\S+)$/i)?.[1];
-
-      if (!token) {
-
-        sendJson(res, 401, {
-          error: 'Manager authentication required.',
-          code: 'AUTH_REQUIRED'
-        });
-
-        return;
-      }
-
       try {
 
-        const decoded =
-          await auth.verifyIdToken(token, true);
-
-        const allowed = new Set(
-          (process.env.AUTHORIZED_MANAGER_UIDS ?? '')
-            .split(',')
-            .map(uid => uid.trim())
-            .filter(Boolean)
+        const uid = await requireManager(
+          auth,
+          req.headers.authorization ?? ''
         );
 
-        if (!allowed.has(decoded.uid)) {
-
-          sendJson(res, 403, {
-            error: 'Manager access denied.',
-            code: 'MANAGER_ROLE_REQUIRED'
-          });
-
-          return;
-        }
+        const user =
+          await auth.getUser(uid);
 
         sendJson(res, 200, {
 
           manager: {
 
-            uid: decoded.uid,
+            uid: user.uid,
 
-            email: decoded.email ?? '',
+            email: user.email ?? '',
 
             displayName:
-              decoded.name ??
-              decoded.email ??
+              user.displayName ??
+              user.email ??
               'Company Manager',
 
             role: 'manager',
@@ -596,23 +624,123 @@ const server = http.createServer(
           }
         });
 
-      } catch {
+      } catch (err) {
 
-        sendJson(res, 401, {
+        if (err instanceof HandlerError) {
 
-          error:
-            'Unable to verify Firebase ID token.',
+          sendJson(res, err.statusCode, {
 
-          code: 'INVALID_TOKEN'
+            error: err.message,
+
+            code: err.errorCode
+          });
+
+          return;
+        }
+
+        console.error(
+          'Manager session verification failed.'
+        );
+
+        sendJson(res, 500, {
+
+          error: 'Manager session unavailable.',
+
+          code: 'INTERNAL_ERROR'
         });
       }
 
       return;
     }
 
-    // ========================================
+    // ====================================
+    // MANAGER WORKER MANAGEMENT APIs
+    // ====================================
+
+    if (path === '/api/manager/workers') {
+
+      try {
+
+        const authorization =
+          req.headers.authorization ?? '';
+
+        // LIST ALL REGISTERED WORKERS
+
+        if (req.method === 'GET') {
+
+          const result = await listWorkers(
+            db,
+            auth,
+            authorization
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // REGISTER NEW WORKER
+
+        if (req.method === 'POST') {
+
+          const body =
+            await readJsonBody(req);
+
+          const result =
+            await registerWorker(
+
+              db,
+
+              auth,
+
+              authorization,
+
+              body
+            );
+
+          sendJson(res, 201, result);
+
+          return;
+        }
+
+        sendJson(res, 405, {
+
+          error: 'Method not allowed.'
+        });
+
+      } catch (err) {
+
+        if (err instanceof HandlerError) {
+
+          sendJson(res, err.statusCode, {
+
+            error: {
+
+              status: err.errorCode,
+
+              message: err.message
+            }
+          });
+
+          return;
+        }
+
+        console.error(
+          'Manager worker API failed.'
+        );
+
+        sendJson(res, 500, {
+
+          error: 'Worker operation failed.'
+        });
+      }
+
+      return;
+    }
+
+    // ====================================
     // EXISTING WATCH POST ROUTES
-    // ========================================
+    // ====================================
 
     if (req.method !== 'POST') {
 
@@ -634,7 +762,9 @@ const server = http.createServer(
       const body =
         await readJsonBody(req);
 
-      // Existing watch ingestion endpoint
+      // ==================================
+      // EXISTING WATCH INGESTION
+      // ==================================
 
       if (path === '/ingestReading') {
 
@@ -657,26 +787,32 @@ const server = http.createServer(
         operation =
           'POST /ingestReading (handleIngestReading)';
 
-        const result = await handleIngestReading(
-          db,
-          {
+        const result =
+          await handleIngestReading(
 
-            headerDeviceId:
-              typeof req.headers['x-device-id'] === 'string'
-                ? req.headers['x-device-id']
-                : undefined,
+            db,
 
-            deviceToken,
+            {
 
-            body
-          }
-        );
+              headerDeviceId:
+                typeof req.headers['x-device-id'] === 'string'
+                  ? req.headers['x-device-id']
+                  : undefined,
+
+              deviceToken,
+
+              body
+            }
+          );
 
         sendJson(res, 200, result);
+
         return;
       }
 
-      // Existing watch pairing endpoint
+      // ==================================
+      // EXISTING WATCH PAIRING
+      // ==================================
 
       if (path === '/pairWatch') {
 
@@ -696,13 +832,20 @@ const server = http.createServer(
           'POST /pairWatch (handlePairWatch)';
 
         const result =
-          await handlePairWatch(db, uid, data);
+          await handlePairWatch(
+            db,
+            uid,
+            data
+          );
 
         sendJson(res, 200, { result });
+
         return;
       }
 
-      // Existing watch recovery endpoint
+      // ==================================
+      // EXISTING WATCH RECOVERY
+      // ==================================
 
       if (path === '/recoverWatch') {
 
@@ -722,11 +865,20 @@ const server = http.createServer(
           'POST /recoverWatch (handleRecoverWatch)';
 
         const result =
-          await handleRecoverWatch(db, uid, data);
+          await handleRecoverWatch(
+            db,
+            uid,
+            data
+          );
 
         sendJson(res, 200, { result });
+
         return;
       }
+
+      // ==================================
+      // UNKNOWN ENDPOINT
+      // ==================================
 
       sendJson(res, 404, {
 
@@ -770,19 +922,36 @@ const server = http.createServer(
   }
 );
 
-// Start server
+// ========================================
+// START SERVER
+// ========================================
 
 const PORT = Number(
   process.env.PORT || 8081
 );
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(
 
-  console.log(
-    `H2S Watch standalone backend listening on port ${PORT}`
-  );
+  PORT,
 
-  console.log(
-    'Public live monitoring: /api/public/live'
-  );
-});
+  '0.0.0.0',
+
+  () => {
+
+    console.log(
+      `H2S Watch standalone backend listening on port ${PORT}`
+    );
+
+    console.log(
+      'Public live monitoring: /api/public/live'
+    );
+
+    console.log(
+      'Manager authentication: /api/manager/session'
+    );
+
+    console.log(
+      'Manager worker management: /api/manager/workers'
+    );
+  }
+);
