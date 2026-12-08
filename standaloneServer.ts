@@ -1,6 +1,9 @@
-
 import * as http from 'http';
-import { cert, getApps, initializeApp } from 'firebase-admin/app';
+import {
+  cert,
+  getApps,
+  initializeApp
+} from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
@@ -281,7 +284,9 @@ async function getPublicLiveData(): Promise<unknown> {
     !assignmentId ||
     !/^[A-Za-z0-9_-]{1,128}$/.test(assignmentId)
   ) {
-    throw new Error('Public assignment not configured.');
+    throw new Error(
+      'Public assignment not configured.'
+    );
   }
 
   const assignmentRef = db
@@ -294,8 +299,13 @@ async function getPublicLiveData(): Promise<unknown> {
   const assignment =
     assignmentSnapshot.data();
 
-  if (!assignment || assignment.effectiveTo != null) {
-    throw new Error('Public assignment is unavailable.');
+  if (
+    !assignment ||
+    assignment.effectiveTo != null
+  ) {
+    throw new Error(
+      'Public assignment is unavailable.'
+    );
   }
 
   const snapshot = await assignmentRef
@@ -329,7 +339,9 @@ async function getPublicLiveData(): Promise<unknown> {
     level < 0 ||
     level > 3
   ) {
-    throw new Error('Invalid stored sensor reading.');
+    throw new Error(
+      'Invalid stored sensor reading.'
+    );
   }
 
   const measuredAtMs =
@@ -339,7 +351,9 @@ async function getPublicLiveData(): Promise<unknown> {
     typeof measuredAtMs !== 'number' ||
     !Number.isFinite(measuredAtMs)
   ) {
-    throw new Error('Invalid measurement timestamp.');
+    throw new Error(
+      'Invalid measurement timestamp.'
+    );
   }
 
   const freshnessSec =
@@ -375,7 +389,7 @@ async function getPublicLiveData(): Promise<unknown> {
   };
 }
 
-// Cache public requests to reduce Firestore reads
+// Cache public requests
 
 async function getCachedPublicLiveData(): Promise<unknown> {
 
@@ -407,9 +421,11 @@ async function getCachedPublicLiveData(): Promise<unknown> {
   return publicLivePending;
 }
 
-// Calculate current online or offline status
+// Calculate online or offline status
 
-function refreshPublicStatus(payload: unknown): unknown {
+function refreshPublicStatus(
+  payload: unknown
+): unknown {
 
   const result = payload as {
     ok: boolean;
@@ -468,8 +484,7 @@ const server = http.createServer(
       return;
     }
 
-    // NEW: Public live monitoring endpoint
-    // No visitor login required
+    // Existing public live monitoring endpoint
 
     if (
       req.method === 'GET' &&
@@ -511,7 +526,93 @@ const server = http.createServer(
       return;
     }
 
-    // Preserve existing POST routes
+    // ========================================
+    // NEW SECURE MANAGER AUTHENTICATION
+    // ========================================
+
+    if (
+      req.method === 'GET' &&
+      path === '/api/manager/session'
+    ) {
+
+      const token = (
+        req.headers.authorization ?? ''
+      ).match(/^Bearer\s+(\S+)$/i)?.[1];
+
+      if (!token) {
+
+        sendJson(res, 401, {
+          error: 'Manager authentication required.',
+          code: 'AUTH_REQUIRED'
+        });
+
+        return;
+      }
+
+      try {
+
+        const decoded =
+          await auth.verifyIdToken(token, true);
+
+        const allowed = new Set(
+          (process.env.AUTHORIZED_MANAGER_UIDS ?? '')
+            .split(',')
+            .map(uid => uid.trim())
+            .filter(Boolean)
+        );
+
+        if (!allowed.has(decoded.uid)) {
+
+          sendJson(res, 403, {
+            error: 'Manager access denied.',
+            code: 'MANAGER_ROLE_REQUIRED'
+          });
+
+          return;
+        }
+
+        sendJson(res, 200, {
+
+          manager: {
+
+            uid: decoded.uid,
+
+            email: decoded.email ?? '',
+
+            displayName:
+              decoded.name ??
+              decoded.email ??
+              'Company Manager',
+
+            role: 'manager',
+
+            authorizationSource:
+              'server_allowlist',
+
+            projectId:
+              process.env.FIREBASE_PROJECT_ID ||
+              process.env.GCLOUD_PROJECT ||
+              'h2sapp-eb2fb'
+          }
+        });
+
+      } catch {
+
+        sendJson(res, 401, {
+
+          error:
+            'Unable to verify Firebase ID token.',
+
+          code: 'INVALID_TOKEN'
+        });
+      }
+
+      return;
+    }
+
+    // ========================================
+    // EXISTING WATCH POST ROUTES
+    // ========================================
 
     if (req.method !== 'POST') {
 
