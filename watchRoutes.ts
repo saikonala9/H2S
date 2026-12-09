@@ -883,3 +883,148 @@ export async function endAssignment(
     endedAt
   };
 }
+
+// ========================================
+// ROTATE WATCH UPLOAD CREDENTIAL
+// ========================================
+
+export async function rotateWatchCredential(
+
+  db: Firestore,
+
+  auth: Auth,
+
+  authorization: string,
+
+  watchId: string
+) {
+
+  const managerUid = await requireManager(
+    auth,
+    authorization
+  );
+
+  if (!validId(watchId)) {
+
+    throw new HandlerError(
+      400,
+      'invalid-argument',
+      'Invalid Watch ID.'
+    );
+  }
+
+  const deviceRef = db
+    .collection('devices')
+    .doc(watchId);
+
+  // GENERATE A SECURE NEW CREDENTIAL
+
+  const token = generateDeviceToken();
+
+  const tokenHash = sha256Hex(token);
+
+  const result = await db.runTransaction(
+    async tx => {
+
+      const snapshot =
+        await tx.get(deviceRef);
+
+      const device = snapshot.data();
+
+      if (!device) {
+
+        throw new HandlerError(
+          404,
+          'not-found',
+          'Watch not found.'
+        );
+      }
+
+      if (device.active === false) {
+
+        throw new HandlerError(
+          409,
+          'failed-precondition',
+          'Cannot rotate credentials for an inactive watch.'
+        );
+      }
+
+      // PROTECT ACTIVE WORKER MONITORING
+
+      if (device.currentAssignmentId) {
+
+        throw new HandlerError(
+          409,
+          'conflict',
+          'End the active watch assignment before rotating its credential.'
+        );
+      }
+
+      const activeAssignments = await tx.get(
+        db.collection('assignments')
+          .where('deviceId', '==', watchId)
+      );
+
+      const hasActiveAssignment =
+        activeAssignments.docs.some(
+          doc => doc.data().effectiveTo == null
+        );
+
+      if (hasActiveAssignment) {
+
+        throw new HandlerError(
+          409,
+          'conflict',
+          'Watch has an active assignment.'
+        );
+      }
+
+      const now = Timestamp.now();
+
+      const updates = {
+
+        tokenHash,
+
+        tokenRevoked: false,
+
+        credentialPrefix:
+          token.slice(0, 8),
+
+        credentialRotatedAt: now,
+
+        credentialRotatedByUid:
+          managerUid,
+
+        updatedAt: now
+      };
+
+      // STORE ONLY THE HASHED CREDENTIAL
+
+      tx.update(deviceRef, updates);
+
+      return watchProfile(
+        watchId,
+        {
+          ...device,
+          ...updates
+        }
+      );
+    }
+  );
+
+  // RETURN THE NEW CREDENTIAL ONLY ONCE
+
+  return {
+
+    ok: true,
+
+    watchId,
+
+    watch: result,
+
+    deviceUploadCredential: token,
+
+    message:
+      'Watch credential rotated successfully. Update the physical watch before using it again.'
+  };
+}
