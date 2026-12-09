@@ -64,9 +64,7 @@ function initAdmin() {
   if (saJson.startsWith('{')) {
 
     initializeApp({
-
       credential: cert(JSON.parse(saJson)),
-
       projectId
     });
 
@@ -94,7 +92,6 @@ async function readJsonBody(
 ): Promise<Record<string, unknown>> {
 
   const chunks: Buffer[] = [];
-
   let total = 0;
 
   for await (const chunk of req) {
@@ -132,7 +129,6 @@ async function readJsonBody(
       parsed === null ||
       Array.isArray(parsed)
     ) {
-
       throw new Error('Invalid request body');
     }
 
@@ -153,11 +149,8 @@ async function readJsonBody(
 // ========================================
 
 function sendJson(
-
   res: http.ServerResponse,
-
   status: number,
-
   payload: unknown
 ) {
 
@@ -180,13 +173,53 @@ function sendJson(
   });
 
   res.end(
-
     status === 204
-
       ? undefined
-
       : JSON.stringify(payload)
   );
+}
+
+// ========================================
+// SAFE ERROR CODE EXTRACTION
+// ========================================
+
+function getSafeErrorCode(
+  err: unknown
+): string {
+
+  if (
+    typeof err !== 'object' ||
+    err === null
+  ) {
+    return 'unknown';
+  }
+
+  const error = err as {
+    code?: unknown;
+    errorInfo?: {
+      code?: unknown;
+    };
+  };
+
+  const code =
+    error.code ??
+    error.errorInfo?.code;
+
+  if (
+    typeof code === 'number' &&
+    Number.isFinite(code)
+  ) {
+    return String(code);
+  }
+
+  if (
+    typeof code === 'string' &&
+    /^[a-zA-Z0-9_/-]{1,100}$/.test(code)
+  ) {
+    return code;
+  }
+
+  return 'unknown';
 }
 
 // ========================================
@@ -194,11 +227,8 @@ function sendJson(
 // ========================================
 
 function sendApiError(
-
   res: http.ServerResponse,
-
   err: unknown,
-
   operation: string
 ) {
 
@@ -219,10 +249,35 @@ function sendApiError(
     return;
   }
 
+  // Log diagnostic codes only.
+  // Never log passwords, tokens,
+  // service account keys or request bodies.
+
+  const safeCode =
+    getSafeErrorCode(err);
+
+  const errorType =
+    err instanceof Error &&
+    /^[a-zA-Z0-9_]{1,80}$/.test(err.name)
+      ? err.name
+      : 'Unknown';
+
   console.error(
+
     'Backend operation failed:',
-    operation
+
+    operation,
+
+    'Error code:',
+
+    safeCode,
+
+    'Error type:',
+
+    errorType
   );
+
+  // Return a generic error to the browser.
 
   sendJson(res, 500, {
 
@@ -242,15 +297,11 @@ function sendApiError(
 // ========================================
 
 async function verifyBearerUid(
-
   req: http.IncomingMessage
-
 ): Promise<string> {
 
   const token = (
-
     req.headers.authorization ?? ''
-
   ).match(/^Bearer\s+(\S+)$/i)?.[1];
 
   if (!token) {
@@ -311,21 +362,15 @@ type PublicLivePayload = {
 // ========================================
 
 async function getPublicLiveData():
-
   Promise<PublicLivePayload> {
 
   const assignmentId = (
-
     process.env.PUBLIC_ASSIGNMENT_ID ?? ''
-
   ).trim();
 
   if (
-
     !assignmentId ||
-
     !/^[A-Za-z0-9_-]{1,128}$/.test(assignmentId)
-
   ) {
 
     throw new Error(
@@ -346,11 +391,8 @@ async function getPublicLiveData():
     assignmentSnapshot.data();
 
   if (
-
     !assignment ||
-
     assignment.effectiveTo != null
-
   ) {
 
     throw new Error(
@@ -358,15 +400,12 @@ async function getPublicLiveData():
     );
   }
 
-  // Registered workers' readings must
-  // only be available through authenticated APIs.
+  // Private worker readings must not
+  // be returned by the public endpoint.
 
   if (
-
     typeof assignment.workerId === 'string' &&
-
     assignment.workerId.length > 0
-
   ) {
 
     throw new Error(
@@ -397,31 +436,19 @@ async function getPublicLiveData():
   }
 
   const rawAdc = data.rawAdc;
-
   const baseline = data.baseline;
-
   const level = data.level;
 
   if (
-
     !Number.isInteger(rawAdc) ||
-
     !Number.isInteger(baseline) ||
-
     !Number.isInteger(level) ||
-
     rawAdc < 0 ||
-
     rawAdc > 4095 ||
-
     baseline < 0 ||
-
     baseline > 4095 ||
-
     level < 0 ||
-
     level > 3
-
   ) {
 
     throw new Error(
@@ -433,11 +460,8 @@ async function getPublicLiveData():
     data.measuredAt?.toMillis() ?? null;
 
   if (
-
     typeof measuredAtMs !== 'number' ||
-
     !Number.isFinite(measuredAtMs)
-
   ) {
 
     throw new Error(
@@ -446,15 +470,10 @@ async function getPublicLiveData():
   }
 
   const freshnessIntervalSec =
-
     typeof data.freshnessIntervalSec === 'number' &&
-
     Number.isFinite(data.freshnessIntervalSec) &&
-
     data.freshnessIntervalSec > 0
-
       ? data.freshnessIntervalSec
-
       : 120;
 
   return {
@@ -496,19 +515,14 @@ let publicLiveCache: {
 } | null = null;
 
 let publicLivePending:
-
   Promise<PublicLivePayload> | null = null;
 
 async function getCachedPublicLiveData():
-
   Promise<PublicLivePayload> {
 
   if (
-
     publicLiveCache &&
-
     publicLiveCache.expiresAt > Date.now()
-
   ) {
 
     return publicLiveCache.payload;
@@ -547,28 +561,20 @@ async function getCachedPublicLiveData():
 // ========================================
 
 function refreshPublicStatus(
-
   result: PublicLivePayload
-
 ): PublicLivePayload {
 
   if (!result.reading) {
-
     return result;
   }
 
   const ageMs =
-
     Date.now() -
-
     result.reading.measuredAtMs;
 
   const online =
-
     ageMs >= 0 &&
-
     ageMs <=
-
       result.reading.freshnessIntervalSec *
       1000;
 
@@ -577,11 +583,8 @@ function refreshPublicStatus(
     ...result,
 
     status:
-
       online
-
         ? 'online'
-
         : 'offline'
   };
 }
@@ -591,7 +594,6 @@ function refreshPublicStatus(
 // ========================================
 
 const server = http.createServer(
-
   async (req, res) => {
 
     if (req.method === 'OPTIONS') {
@@ -601,12 +603,16 @@ const server = http.createServer(
       return;
     }
 
+    // Fixed operation names are used
+    // for diagnostic logging.
+
+    let operation =
+      req.method ?? 'unknown';
+
     try {
 
       const url = new URL(
-
         req.url ?? '/',
-
         'http://localhost'
       );
 
@@ -622,14 +628,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         (
           path === '/' ||
           path === '/health'
         )
-
       ) {
 
         sendJson(res, 200, {
@@ -647,12 +650,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/public/live'
-
       ) {
+
+        operation = 'GET /api/public/live';
 
         try {
 
@@ -660,11 +662,8 @@ const server = http.createServer(
             await getCachedPublicLiveData();
 
           sendJson(
-
             res,
-
             200,
-
             refreshPublicStatus(payload)
           );
 
@@ -691,54 +690,23 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/manager/session'
-
       ) {
 
-        const uid = await requireManager(
+        operation = 'GET /api/manager/session';
 
-          auth,
-
-          authorization
-        );
-
-        const user =
-          await auth.getUser(uid);
+        const manager =
+          await requireManager(
+            auth,
+            authorization
+          );
 
         sendJson(res, 200, {
 
           ok: true,
 
-          manager: {
-
-            uid: user.uid,
-
-            email: user.email ?? '',
-
-            displayName:
-
-              user.displayName ??
-
-              user.email ??
-
-              'Company Manager',
-
-            role: 'manager',
-
-            authorizationSource:
-              'server_allowlist',
-
-            projectId:
-
-              process.env.FIREBASE_PROJECT_ID ||
-
-              process.env.GCLOUD_PROJECT ||
-
-              'h2sapp-eb2fb'
-          }
+          manager
         });
 
         return;
@@ -749,12 +717,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/manager/workers'
-
       ) {
+
+        operation = 'GET /api/manager/workers';
 
         const result = await listWorkers(
 
@@ -775,17 +742,14 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/api/manager/workers'
-
       ) {
 
+        operation = 'POST /api/manager/workers';
+
         await requireManager(
-
           auth,
-
           authorization
         );
 
@@ -813,12 +777,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/manager/watches'
-
       ) {
+
+        operation = 'GET /api/manager/watches';
 
         const result = await listWatches(
 
@@ -839,17 +802,14 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/api/manager/watches'
-
       ) {
 
+        operation = 'POST /api/manager/watches';
+
         await requireManager(
-
           auth,
-
           authorization
         );
 
@@ -877,12 +837,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/manager/assignments'
-
       ) {
+
+        operation = 'GET /api/manager/assignments';
 
         const result = await listAssignments(
 
@@ -903,17 +862,14 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/api/manager/assignments'
-
       ) {
 
+        operation = 'POST /api/manager/assignments';
+
         await requireManager(
-
           auth,
-
           authorization
         );
 
@@ -943,17 +899,16 @@ const server = http.createServer(
       // ==================================
 
       const endAssignmentMatch = path.match(
-
         /^\/api\/manager\/assignments\/([A-Za-z0-9_-]{1,128})\/end$/
       );
 
       if (
-
         method === 'POST' &&
-
         endAssignmentMatch
-
       ) {
+
+        operation =
+          'POST /api/manager/assignments/:id/end';
 
         const assignmentId =
           endAssignmentMatch[1];
@@ -981,49 +936,39 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         (
-
           path === '/api/worker/analytics' ||
-
           path === '/api/manager/analytics'
-
         )
-
       ) {
+
+        operation =
+          path === '/api/worker/analytics'
+            ? 'GET /api/worker/analytics'
+            : 'GET /api/manager/analytics';
 
         const input = {
 
           workerId:
-
             url.searchParams.get('workerId') ??
             '',
 
           fromDate:
-
             url.searchParams.get('fromDate') ??
-
             url.searchParams.get('from') ??
-
             '',
 
           toDate:
-
             url.searchParams.get('toDate') ??
-
             url.searchParams.get('to') ??
-
             '',
 
           groupBy:
-
             url.searchParams.get('groupBy') ??
             'day',
 
           shift:
-
             url.searchParams.get('shift') ??
             'all'
         };
@@ -1071,12 +1016,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/api/worker/login'
-
       ) {
+
+        operation = 'POST /api/worker/login';
 
         const body =
           await readJsonBody(req);
@@ -1100,18 +1044,14 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         (
-
           path === '/api/worker/session' ||
-
           path === '/api/worker/profile'
-
         )
-
       ) {
+
+        operation = 'GET /api/worker/profile';
 
         const result = await getWorkerProfile(
 
@@ -1132,12 +1072,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/worker/assignment'
-
       ) {
+
+        operation = 'GET /api/worker/assignment';
 
         const result = await getWorkerAssignment(
 
@@ -1158,12 +1097,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/worker/live'
-
       ) {
+
+        operation = 'GET /api/worker/live';
 
         const result = await getWorkerLive(
 
@@ -1184,12 +1122,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/worker/history'
-
       ) {
+
+        operation = 'GET /api/worker/history';
 
         const fromDate =
 
@@ -1230,12 +1167,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'GET' &&
-
         path === '/api/worker/alerts'
-
       ) {
+
+        operation = 'GET /api/worker/alerts';
 
         const result = await getWorkerAlerts(
 
@@ -1256,14 +1192,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/api/worker/logout'
-
       ) {
 
-        // Verify worker identity.
+        operation = 'POST /api/worker/logout';
 
         await getWorkerProfile(
 
@@ -1273,9 +1206,6 @@ const server = http.createServer(
 
           authorization
         );
-
-        // The website must remove its
-        // stored session and authentication token.
 
         sendJson(res, 200, {
 
@@ -1292,12 +1222,11 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/ingestReading'
-
       ) {
+
+        operation = 'POST /ingestReading';
 
         const body =
           await readJsonBody(req);
@@ -1317,9 +1246,7 @@ const server = http.createServer(
           bearerToken ||
 
           String(
-
             req.headers['x-device-token'] ?? ''
-
           ).trim();
 
         const result = await handleIngestReading(
@@ -1352,20 +1279,14 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/pairWatch'
-
       ) {
 
-        // Legacy pairing disabled by default.
-        // Enable only for controlled migration.
+        operation = 'POST /pairWatch';
 
         if (
-
           process.env.ENABLE_LEGACY_PAIRING !== 'true'
-
         ) {
 
           throw new HandlerError(
@@ -1375,7 +1296,8 @@ const server = http.createServer(
           );
         }
 
-        const uid = await verifyBearerUid(req);
+        const uid =
+          await verifyBearerUid(req);
 
         const body =
           await readJsonBody(req);
@@ -1411,17 +1333,14 @@ const server = http.createServer(
       // ==================================
 
       if (
-
         method === 'POST' &&
-
         path === '/recoverWatch'
-
       ) {
 
+        operation = 'POST /recoverWatch';
+
         if (
-
           process.env.ENABLE_LEGACY_PAIRING !== 'true'
-
         ) {
 
           throw new HandlerError(
@@ -1487,7 +1406,7 @@ const server = http.createServer(
 
         err,
 
-        req.method ?? 'unknown'
+        operation
       );
     }
   }
@@ -1498,7 +1417,6 @@ const server = http.createServer(
 // ========================================
 
 const PORT = Number(
-
   process.env.PORT || 8081
 );
 
@@ -1559,7 +1477,13 @@ server.listen(
     );
 
     console.log(
+      'Secure backend error diagnostics enabled'
+    );
+
+    console.log(
+
       'Legacy pairing enabled: ' +
+
       (
         process.env.ENABLE_LEGACY_PAIRING === 'true'
       )
