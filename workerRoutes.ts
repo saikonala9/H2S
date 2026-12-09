@@ -6,20 +6,25 @@ import {
 } from 'firebase-admin/firestore';
 
 import { HandlerError } from './handlers';
+import { requireManager } from './managerRoutes';
+import { calculateAnalytics } from './analytics';
 
 // ========================================
-// TIME CONFIGURATION
+// CONFIGURATION
 // ========================================
 
 const IST_OFFSET_MS = 19800000;
 const DAY_MS = 86400000;
+
+const MAX_HISTORY_RECORDS = 10000;
+const MAX_ALERT_RECORDS = 5000;
+const MAX_HISTORY_DAYS = 31;
 
 // ========================================
 // HELPER FUNCTIONS
 // ========================================
 
 function textValue(value: unknown): string {
-
   return typeof value === 'string'
     ? value.trim()
     : '';
@@ -30,7 +35,10 @@ function toMs(value: any): number | null {
   if (value == null) return null;
 
   if (typeof value.toMillis === 'function') {
-    return value.toMillis();
+
+    const ms = value.toMillis();
+
+    return Number.isFinite(ms) ? ms : null;
   }
 
   if (
@@ -98,6 +106,90 @@ function parseIstDate(value: string): number {
   return ms;
 }
 
+function validSensorValues(
+  rawAdc: number,
+  baseline: number,
+  level: number
+): boolean {
+
+  return (
+
+    Number.isInteger(rawAdc) &&
+    rawAdc >= 0 &&
+    rawAdc <= 4095 &&
+
+    Number.isInteger(baseline) &&
+    baseline >= 0 &&
+    baseline <= 4095 &&
+
+    Number.isInteger(level) &&
+    level >= 0 &&
+    level <= 3
+  );
+}
+
+// ========================================
+// WORKER PROFILE TYPE
+// ========================================
+
+interface WorkerProfile {
+
+  workerId: string;
+
+  firebaseUid: string;
+
+  name: string;
+
+  email: string;
+
+  department: string;
+
+  jobTitle: string;
+
+  employeeCode: string;
+
+  active: boolean;
+}
+
+// ========================================
+// FORMAT WORKER PROFILE
+// ========================================
+
+function formatWorker(
+  workerId: string,
+  data: Record<string, unknown>
+): WorkerProfile {
+
+  return {
+
+    workerId,
+
+    firebaseUid:
+      textValue(data.firebaseUid),
+
+    name:
+      textValue(data.name),
+
+    email:
+      textValue(data.email),
+
+    department:
+      textValue(data.department),
+
+    jobTitle:
+      textValue(data.jobTitle),
+
+    employeeCode:
+      textValue(data.employeeCode) ||
+      workerId,
+
+    active:
+      data.active !== false &&
+      data.status !== 'inactive' &&
+      data.status !== 'disabled'
+  };
+}
+
 // ========================================
 // RESOLVE WORKER ACCOUNT
 // ========================================
@@ -105,12 +197,16 @@ function parseIstDate(value: string): number {
 async function resolveWorker(
   db: Firestore,
   uid: string
-) {
+): Promise<WorkerProfile> {
 
   const snapshot = await db
+
     .collection('workers')
+
     .where('firebaseUid', '==', uid)
+
     .limit(2)
+
     .get();
 
   if (snapshot.size !== 1) {
@@ -124,13 +220,12 @@ async function resolveWorker(
 
   const doc = snapshot.docs[0];
 
-  const data = doc.data();
+  const worker = formatWorker(
+    doc.id,
+    doc.data()
+  );
 
-  if (
-    data.active === false ||
-    data.status === 'inactive' ||
-    data.status === 'disabled'
-  ) {
+  if (!worker.active) {
 
     throw new HandlerError(
       403,
@@ -139,25 +234,7 @@ async function resolveWorker(
     );
   }
 
-  return {
-
-    workerId: doc.id,
-
-    firebaseUid: uid,
-
-    name: data.name ?? '',
-
-    email: data.email ?? '',
-
-    department: data.department ?? '',
-
-    jobTitle: data.jobTitle ?? '',
-
-    employeeCode:
-      data.employeeCode ?? doc.id,
-
-    active: true
-  };
+  return worker;
 }
 
 // ========================================
@@ -165,10 +242,14 @@ async function resolveWorker(
 // ========================================
 
 export async function requireWorker(
+
   db: Firestore,
+
   auth: Auth,
+
   authorization: string
-) {
+
+): Promise<WorkerProfile> {
 
   const token = authorization
     .match(/^Bearer\s+(\S+)$/i)?.[1];
@@ -204,20 +285,67 @@ export async function requireWorker(
 }
 
 // ========================================
+// VERIFY HISTORICAL OWNERSHIP
+// ========================================
+
+function belongsToWorker(
+
+  data: Record<string, unknown>,
+
+  worker: WorkerProfile
+
+): boolean {
+
+  if (
+    data.workerId != null &&
+    data.workerId !== worker.workerId
+  ) {
+    return false;
+  }
+
+  if (
+    data.workerUid != null &&
+    data.workerUid !== worker.firebaseUid
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+// ========================================
 // GET WORKER ASSIGNMENTS
 // ========================================
 
 async function getWorkerAssignments(
+
   db: Firestore,
-  uid: string
+
+  worker: WorkerProfile
+
 ) {
 
   const snapshot = await db
+
     .collection('assignments')
-    .where('activeUid', '==', uid)
+
+    .where(
+      'activeUid',
+      '==',
+      worker.firebaseUid
+    )
+
     .get();
 
-  return snapshot.docs;
+  return snapshot.docs.filter(doc => {
+
+    const data = doc.data();
+
+    return belongsToWorker(
+      data,
+      worker
+    );
+  });
 }
 
 // ========================================
@@ -225,16 +353,17 @@ async function getWorkerAssignments(
 // ========================================
 
 async function resolveActiveAssignment(
+
   db: Firestore,
-  worker: Awaited<
-    ReturnType<typeof resolveWorker>
-  >
+
+  worker: WorkerProfile
+
 ) {
 
   const assignments =
     await getWorkerAssignments(
       db,
-      worker.firebaseUid
+      worker
     );
 
   const activeAssignments =
@@ -242,9 +371,16 @@ async function resolveActiveAssignment(
 
       const data = doc.data();
 
+      const startedAt =
+        toMs(data.effectiveFrom);
+
       return (
+
         data.effectiveTo == null &&
-        data.effectiveFrom != null
+
+        startedAt !== null &&
+
+        startedAt <= Date.now()
       );
     });
 
@@ -269,7 +405,8 @@ async function resolveActiveAssignment(
 
   const data = doc.data();
 
-  const deviceId = textValue(data.deviceId);
+  const deviceId =
+    textValue(data.deviceId);
 
   if (!deviceId) {
 
@@ -281,11 +418,15 @@ async function resolveActiveAssignment(
   }
 
   const deviceDoc = await db
+
     .collection('devices')
+
     .doc(deviceId)
+
     .get();
 
-  const device = deviceDoc.data();
+  const device =
+    deviceDoc.data();
 
   if (
     !device ||
@@ -293,7 +434,9 @@ async function resolveActiveAssignment(
   ) {
 
     return {
+
       assignment: null,
+
       watch: null
     };
   }
@@ -308,13 +451,15 @@ async function resolveActiveAssignment(
 
     workerName: worker.name,
 
-    startedAt: toIso(data.effectiveFrom),
+    startedAt:
+      toIso(data.effectiveFrom),
 
     endedAt: null,
 
     active: true,
 
-    shift: data.shift ?? 'morning'
+    shift:
+      data.shift ?? 'morning'
   };
 
   const watch = {
@@ -335,11 +480,17 @@ async function resolveActiveAssignment(
       120,
 
     activeShift:
-      data.shift ?? 'morning'
+      data.shift ?? 'morning',
+
+    active:
+      device.active !== false &&
+      device.tokenRevoked !== true
   };
 
   return {
+
     assignment,
+
     watch
   };
 }
@@ -349,13 +500,17 @@ async function resolveActiveAssignment(
 // ========================================
 
 export async function loginWorker(
+
   db: Firestore,
+
   auth: Auth,
+
   body: Record<string, unknown>
+
 ) {
 
-  const email = textValue(body.email)
-    .toLowerCase();
+  const email =
+    textValue(body.email).toLowerCase();
 
   const password =
     typeof body.password === 'string'
@@ -455,8 +610,12 @@ export async function loginWorker(
     watch,
 
     expiresAt: new Date(
+
       Date.now() +
-      Number(result.expiresIn || 3600) * 1000
+
+      Number(result.expiresIn || 3600) *
+      1000
+
     ).toISOString()
   };
 }
@@ -472,6 +631,7 @@ export async function getWorkerProfile(
   auth: Auth,
 
   authorization: string
+
 ) {
 
   const worker = await requireWorker(
@@ -509,6 +669,7 @@ export async function getWorkerAssignment(
   auth: Auth,
 
   authorization: string
+
 ) {
 
   const worker = await requireWorker(
@@ -544,6 +705,7 @@ export async function getWorkerLive(
   auth: Auth,
 
   authorization: string
+
 ) {
 
   const worker = await requireWorker(
@@ -571,8 +733,11 @@ export async function getWorkerLive(
     watch
   };
 
-  if (!assignment) {
-
+  if (
+    !assignment ||
+    !watch ||
+    !watch.active
+  ) {
     return offline;
   }
 
@@ -590,8 +755,10 @@ export async function getWorkerLive(
 
   const data = snapshot.data();
 
-  if (!data) {
-
+  if (
+    !data ||
+    !belongsToWorker(data, worker)
+  ) {
     return offline;
   }
 
@@ -605,7 +772,7 @@ export async function getWorkerLive(
 
     Number(data.freshnessIntervalSec) ||
 
-    watch?.freshnessIntervalSec ||
+    watch.freshnessIntervalSec ||
 
     120;
 
@@ -614,7 +781,6 @@ export async function getWorkerLive(
     startedAtMs === null ||
     measuredAtMs < startedAtMs
   ) {
-
     return offline;
   }
 
@@ -625,28 +791,22 @@ export async function getWorkerLive(
     ageMs < 0 ||
     ageMs > freshnessIntervalSec * 1000
   ) {
-
     return offline;
   }
 
-  const rawAdc = Number(data.rawAdc);
+  const rawAdc = data.rawAdc;
 
-  const baseline = Number(data.baseline);
+  const baseline = data.baseline;
 
-  const level = Number(data.level);
+  const level = data.level;
 
   if (
-    !Number.isInteger(rawAdc) ||
-    !Number.isInteger(baseline) ||
-    !Number.isInteger(level) ||
-    rawAdc < 0 ||
-    rawAdc > 4095 ||
-    baseline < 0 ||
-    baseline > 4095 ||
-    level < 0 ||
-    level > 3
+    !validSensorValues(
+      rawAdc,
+      baseline,
+      level
+    )
   ) {
-
     return offline;
   }
 
@@ -668,10 +828,8 @@ export async function getWorkerLive(
 
       baseline,
 
-      delta: Math.max(
-        0,
-        rawAdc - baseline
-      ),
+      delta:
+        Math.max(0, rawAdc - baseline),
 
       level,
 
@@ -683,64 +841,91 @@ export async function getWorkerLive(
 }
 
 // ========================================
-// WORKER HISTORICAL MEASUREMENTS
+// VALIDATE HISTORICAL DATE RANGE
 // ========================================
 
-export async function getWorkerHistory(
-
-  db: Firestore,
-
-  auth: Auth,
-
-  authorization: string,
+function historyRange(
 
   fromDate: string,
 
   toDate: string
+
 ) {
 
-  const worker = await requireWorker(
-    db,
-    auth,
-    authorization
-  );
+  const today =
+    getIstDate(Date.now());
 
-  const today = getIstDate(Date.now());
+  const from =
+    fromDate || today;
 
-  const startMs = parseIstDate(
-    fromDate || today
-  );
+  const to =
+    toDate || from;
 
-  const endMs = Math.min(
+  const startMs =
+    parseIstDate(from);
 
-    parseIstDate(toDate || today) +
-      DAY_MS,
+  const requestedEnd =
+    parseIstDate(to) + DAY_MS;
 
-    Date.now() + 1
-  );
-
-  if (startMs >= endMs) {
+  if (
+    requestedEnd <= startMs ||
+    requestedEnd - startMs >
+      MAX_HISTORY_DAYS * DAY_MS
+  ) {
 
     throw new HandlerError(
       400,
       'invalid-argument',
-      'Invalid historical date range.'
+      'Detailed history supports up to 31 days. Use Reports for longer periods.'
     );
   }
+
+  return {
+
+    fromDate: from,
+
+    toDate: to,
+
+    startMs,
+
+    endMs: Math.min(
+      requestedEnd,
+      Date.now() + 1
+    )
+  };
+}
+
+// ========================================
+// SHARED HISTORICAL MEASUREMENTS
+// ========================================
+
+async function loadWorkerHistory(
+
+  db: Firestore,
+
+  worker: WorkerProfile,
+
+  fromDate: string,
+
+  toDate: string
+
+) {
+
+  const range = historyRange(
+    fromDate,
+    toDate
+  );
 
   const assignments =
     await getWorkerAssignments(
       db,
-      worker.firebaseUid
+      worker
     );
 
   const measurements:
     Record<string, unknown>[] = [];
 
-  // Fail explicitly instead of silently
-  // truncating long historical reports.
-
-  const MAX_RECORDS = 100000;
+  let scanned = 0;
 
   for (const assignmentDoc of assignments) {
 
@@ -757,14 +942,25 @@ export async function getWorkerHistory(
       continue;
     }
 
+    if (
+      assignment.effectiveTo != null &&
+      assignmentEnd === null
+    ) {
+      continue;
+    }
+
     const queryStart = Math.max(
-      startMs,
+
+      range.startMs,
+
       assignmentStart
     );
 
     const queryEnd = Math.min(
-      endMs,
-      assignmentEnd ?? endMs
+
+      range.endMs,
+
+      assignmentEnd ?? range.endMs
     );
 
     if (queryStart >= queryEnd) {
@@ -772,71 +968,74 @@ export async function getWorkerHistory(
     }
 
     const remaining =
-      MAX_RECORDS - measurements.length;
+      MAX_HISTORY_RECORDS - scanned;
 
-    const snapshot = await assignmentDoc.ref
+    const snapshot =
+      await assignmentDoc.ref
 
-      .collection('measurements')
+        .collection('measurements')
 
-      .where(
-        'measuredAt',
-        '>=',
-        Timestamp.fromMillis(queryStart)
-      )
+        .where(
+          'measuredAt',
+          '>=',
+          Timestamp.fromMillis(queryStart)
+        )
 
-      .where(
-        'measuredAt',
-        '<',
-        Timestamp.fromMillis(queryEnd)
-      )
+        .where(
+          'measuredAt',
+          '<',
+          Timestamp.fromMillis(queryEnd)
+        )
 
-      .orderBy('measuredAt', 'asc')
+        .orderBy('measuredAt', 'asc')
 
-      .limit(remaining + 1)
+        .limit(remaining + 1)
 
-      .get();
+        .get();
 
     if (snapshot.size > remaining) {
 
       throw new HandlerError(
         413,
         'failed-precondition',
-        'Large report requires historical aggregation.'
+        'Too many individual readings. Select a shorter date range or use Reports.'
       );
     }
+
+    scanned += snapshot.size;
 
     for (const doc of snapshot.docs) {
 
       const data = doc.data();
 
-      const measuredAtMs =
-        toMs(data.measuredAt);
-
-      if (measuredAtMs === null) {
+      if (!belongsToWorker(data, worker)) {
         continue;
       }
 
-      const rawAdc =
-        Number(data.rawAdc);
-
-      const baseline =
-        Number(data.baseline);
-
-      const level =
-        Number(data.level);
+      const measuredAtMs =
+        toMs(data.measuredAt);
 
       if (
-        !Number.isInteger(rawAdc) ||
-        !Number.isInteger(baseline) ||
-        !Number.isInteger(level) ||
-        rawAdc < 0 ||
-        rawAdc > 4095 ||
-        baseline < 0 ||
-        baseline > 4095 ||
-        level < 0 ||
-        level > 3
+        measuredAtMs === null ||
+        measuredAtMs < queryStart ||
+        measuredAtMs >= queryEnd
       ) {
+        continue;
+      }
 
+      const rawAdc = data.rawAdc;
+
+      const baseline = data.baseline;
+
+      const level = data.level;
+
+      if (
+        !validSensorValues(
+          rawAdc,
+          baseline,
+          level
+        )
+      ) {
         continue;
       }
 
@@ -860,6 +1059,7 @@ export async function getWorkerHistory(
           worker.workerId,
 
         workerName:
+          assignment.workerName ??
           worker.name,
 
         measuredAt:
@@ -873,6 +1073,8 @@ export async function getWorkerHistory(
         baseline,
 
         delta,
+
+        relativeDiff: delta,
 
         level,
 
@@ -892,8 +1094,89 @@ export async function getWorkerHistory(
     (a, b) =>
 
       Number(b.measuredAtMs) -
+
       Number(a.measuredAtMs)
   );
+
+  // Use the existing shared analytics engine
+  // for consistent hourly calculations.
+
+  const report = calculateAnalytics(
+
+    measurements,
+
+    range.fromDate,
+
+    range.toDate,
+
+    'hour',
+
+    'all'
+  );
+
+  const hourlyRecords = report.rows
+
+    .map(row => {
+
+      const istHour = new Date(
+
+        row.startMs + IST_OFFSET_MS
+
+      ).getUTCHours();
+
+      const shift =
+
+        istHour >= 8 && istHour < 12
+
+          ? 'morning'
+
+          : istHour >= 15 && istHour < 18
+
+            ? 'afternoon'
+
+            : 'offShift';
+
+      return {
+
+        ...row,
+
+        ...row.stats,
+
+        date:
+          getIstDate(row.startMs),
+
+        hour: istHour,
+
+        hourKey:
+          String(istHour)
+            .padStart(2, '0'),
+
+        shift,
+
+        averageReading:
+          row.stats.average,
+
+        highestReading:
+          row.stats.maxReading,
+
+        recordedSamples:
+          row.stats.measurementCount,
+
+        highAlertSamples:
+          row.stats.highSampleCount,
+
+        status:
+          row.stats.hasData
+
+            ? 'recorded'
+
+            : row.scheduledHoliday
+
+              ? 'holiday'
+
+              : 'no-data'
+      };
+    });
 
   return {
 
@@ -901,42 +1184,247 @@ export async function getWorkerHistory(
 
     workerId: worker.workerId,
 
-    fromDate: fromDate || today,
+    fromDate: range.fromDate,
 
-    toDate: toDate || today,
+    toDate: range.toDate,
 
     totalMeasurements:
       measurements.length,
 
     measurements,
 
-    hourlyRecords: []
+    hourlyRecords
   };
 }
 
 // ========================================
-// WORKER ALERT HISTORY
+// WORKER PERSONAL HISTORY
 // ========================================
 
-export async function getWorkerAlerts(
+export async function getWorkerHistory(
 
   db: Firestore,
 
   auth: Auth,
 
-  authorization: string
+  authorization: string,
+
+  fromDate: string,
+
+  toDate: string
+
 ) {
 
   const worker = await requireWorker(
+
     db,
+
+    auth,
+
+    authorization
+  );
+
+  return loadWorkerHistory(
+
+    db,
+
+    worker,
+
+    fromDate,
+
+    toDate
+  );
+}
+
+// ========================================
+// LOAD WORKER FOR MANAGER ACCESS
+// ========================================
+
+async function loadManagedWorker(
+
+  db: Firestore,
+
+  workerId: string
+
+): Promise<WorkerProfile> {
+
+  if (
+    !/^[A-Za-z0-9_-]{1,64}$/
+      .test(workerId)
+  ) {
+
+    throw new HandlerError(
+      400,
+      'invalid-argument',
+      'Invalid Worker ID.'
+    );
+  }
+
+  const snapshot = await db
+
+    .collection('workers')
+
+    .doc(workerId)
+
+    .get();
+
+  const data = snapshot.data();
+
+  if (!data) {
+
+    throw new HandlerError(
+      404,
+      'not-found',
+      'Worker not found.'
+    );
+  }
+
+  const worker = formatWorker(
+    snapshot.id,
+    data
+  );
+
+  if (!worker.firebaseUid) {
+
+    throw new HandlerError(
+      409,
+      'failed-precondition',
+      'Worker authentication account is missing.'
+    );
+  }
+
+  // Managers may inspect historical records
+  // belonging to inactive workers.
+
+  return worker;
+}
+
+// ========================================
+// MANAGER ACCESS TO WORKER HISTORY
+// ========================================
+
+export async function getManagerWorkerHistory(
+
+  db: Firestore,
+
+  auth: Auth,
+
+  authorization: string,
+
+  workerId: string,
+
+  fromDate: string,
+
+  toDate: string
+
+) {
+
+  await requireManager(
     auth,
     authorization
+  );
+
+  const worker =
+    await loadManagedWorker(
+      db,
+      workerId
+    );
+
+  const history =
+    await loadWorkerHistory(
+
+      db,
+
+      worker,
+
+      fromDate,
+
+      toDate
+    );
+
+  return {
+
+    ...history,
+
+    workerName: worker.name,
+
+    worker
+  };
+}
+
+// ========================================
+// ALERT DATE FILTERING
+// ========================================
+
+function alertRange(
+
+  fromDate: string,
+
+  toDate: string
+
+) {
+
+  const startMs = fromDate
+
+    ? parseIstDate(fromDate)
+
+    : Date.UTC(2024, 0, 1);
+
+  const endMs = toDate
+
+    ? Math.min(
+
+        parseIstDate(toDate) + DAY_MS,
+
+        Date.now() + 1
+      )
+
+    : Date.now() + 1;
+
+  if (startMs >= endMs) {
+
+    throw new HandlerError(
+      400,
+      'invalid-argument',
+      'Invalid alert date range.'
+    );
+  }
+
+  return {
+
+    startMs,
+
+    endMs
+  };
+}
+
+// ========================================
+// SHARED ALERT HISTORY
+// ========================================
+
+async function loadWorkerAlerts(
+
+  db: Firestore,
+
+  worker: WorkerProfile,
+
+  fromDate = '',
+
+  toDate = '',
+
+  budget = { remaining: MAX_ALERT_RECORDS }
+
+) {
+
+  const range = alertRange(
+    fromDate,
+    toDate
   );
 
   const assignments =
     await getWorkerAssignments(
       db,
-      worker.firebaseUid
+      worker
     );
 
   const alerts:
@@ -957,17 +1445,72 @@ export async function getWorkerAlerts(
       continue;
     }
 
-    const snapshot = await assignmentDoc.ref
+    if (
+      assignment.effectiveTo != null &&
+      assignmentEnd === null
+    ) {
+      continue;
+    }
 
-      .collection('alerts')
+    const queryStart = Math.max(
 
-      .orderBy('startedAt', 'desc')
+      range.startMs,
 
-      .get();
+      assignmentStart
+    );
+
+    const queryEnd = Math.min(
+
+      range.endMs,
+
+      assignmentEnd ?? range.endMs
+    );
+
+    if (queryStart >= queryEnd) {
+      continue;
+    }
+
+    const snapshot =
+      await assignmentDoc.ref
+
+        .collection('alerts')
+
+        .where(
+          'startedAt',
+          '>=',
+          Timestamp.fromMillis(queryStart)
+        )
+
+        .where(
+          'startedAt',
+          '<',
+          Timestamp.fromMillis(queryEnd)
+        )
+
+        .orderBy('startedAt', 'desc')
+
+        .limit(budget.remaining + 1)
+
+        .get();
+
+    if (snapshot.size > budget.remaining) {
+
+      throw new HandlerError(
+        413,
+        'failed-precondition',
+        'Too many alert records. Select a shorter date range.'
+      );
+    }
+
+    budget.remaining -= snapshot.size;
 
     for (const doc of snapshot.docs) {
 
       const data = doc.data();
+
+      if (!belongsToWorker(data, worker)) {
+        continue;
+      }
 
       const startedAtMs =
         toMs(data.startedAt);
@@ -975,17 +1518,63 @@ export async function getWorkerAlerts(
       const endedAtMs =
         toMs(data.endedAt);
 
+      const lastElevatedAtMs =
+        toMs(data.lastElevatedAt);
+
       if (
         startedAtMs === null ||
-        startedAtMs < assignmentStart ||
-        (
-          assignmentEnd !== null &&
-          startedAtMs >= assignmentEnd
-        )
+        startedAtMs < queryStart ||
+        startedAtMs >= queryEnd
       ) {
-
         continue;
       }
+
+      let status =
+        textValue(data.status) ||
+        'active_or_unknown';
+
+      let effectiveEnd = endedAtMs;
+
+      // An ended assignment is not a
+      // currently monitored alert.
+
+      if (assignmentEnd !== null) {
+
+        if (effectiveEnd !== null) {
+
+          effectiveEnd = Math.min(
+            effectiveEnd,
+            assignmentEnd
+          );
+        }
+
+        status = 'ended';
+      }
+
+      const freshnessIntervalSec =
+        Number(
+          assignment.freshnessIntervalSec
+        ) || 120;
+
+      const ageMs =
+        lastElevatedAtMs === null
+
+          ? Number.POSITIVE_INFINITY
+
+          : Date.now() - lastElevatedAtMs;
+
+      const isCurrent =
+
+        assignmentEnd === null &&
+
+        endedAtMs === null &&
+
+        status === 'active_or_unknown' &&
+
+        ageMs >= 0 &&
+
+        ageMs <=
+          freshnessIntervalSec * 1000;
 
       alerts.push({
 
@@ -998,27 +1587,33 @@ export async function getWorkerAlerts(
         deviceId:
           assignment.deviceId,
 
+        watchId:
+          assignment.deviceId,
+
         workerId:
           worker.workerId,
 
         workerName:
+          assignment.workerName ??
           worker.name,
 
         startedAt:
-          toIso(data.startedAt),
+          new Date(startedAtMs)
+            .toISOString(),
 
         endedAt:
-          endedAtMs !== null
-            ? new Date(
-                Math.min(
-                  endedAtMs,
-                  assignmentEnd ?? endedAtMs
-                )
-              ).toISOString()
+          effectiveEnd !== null
+
+            ? new Date(effectiveEnd)
+                .toISOString()
+
             : null,
 
         peakAt:
           toIso(data.peakAt),
+
+        lastElevatedAt:
+          toIso(data.lastElevatedAt),
 
         highestLevel:
           data.highestLevel ?? null,
@@ -1035,8 +1630,21 @@ export async function getWorkerAlerts(
         sampleCount:
           data.sampleCount ?? null,
 
-        status:
-          data.status ?? null
+        status,
+
+        isCurrent,
+
+        monitoringStatus:
+
+          isCurrent
+
+            ? 'current'
+
+            : status === 'ended'
+
+              ? 'ended'
+
+              : 'unknown'
       });
     }
   }
@@ -1050,12 +1658,208 @@ export async function getWorkerAlerts(
       Date.parse(String(a.startedAt))
   );
 
+  return alerts;
+}
+
+// ========================================
+// WORKER PERSONAL ALERT HISTORY
+// ========================================
+
+export async function getWorkerAlerts(
+
+  db: Firestore,
+
+  auth: Auth,
+
+  authorization: string,
+
+  fromDate = '',
+
+  toDate = ''
+
+) {
+
+  const worker =
+    await requireWorker(
+
+      db,
+
+      auth,
+
+      authorization
+    );
+
+  const alerts =
+    await loadWorkerAlerts(
+
+      db,
+
+      worker,
+
+      fromDate,
+
+      toDate
+    );
+
   return {
 
     ok: true,
 
     workerId: worker.workerId,
 
-    alerts
+    totalAlerts:
+      alerts.length,
+
+    alerts,
+
+    currentAlerts:
+      alerts.filter(
+        alert => alert.isCurrent === true
+      ),
+
+    historicalAlerts:
+      alerts.filter(
+        alert => alert.isCurrent !== true
+      )
+  };
+}
+
+// ========================================
+// MANAGER COMPANY-WIDE ALERT HISTORY
+// ========================================
+
+export async function getManagerAlerts(
+
+  db: Firestore,
+
+  auth: Auth,
+
+  authorization: string,
+
+  input: Record<string, unknown> = {}
+
+) {
+
+  await requireManager(
+    auth,
+    authorization
+  );
+
+  const workerId =
+    textValue(input.workerId);
+
+  const fromDate =
+    textValue(input.fromDate);
+
+  const toDate =
+    textValue(input.toDate);
+
+  alertRange(
+    fromDate,
+    toDate
+  );
+
+  let workers: WorkerProfile[];
+
+  if (workerId) {
+
+    workers = [
+
+      await loadManagedWorker(
+        db,
+        workerId
+      )
+    ];
+
+  } else {
+
+    const snapshot =
+      await db.collection('workers').get();
+
+    workers = snapshot.docs
+
+      .map(doc =>
+
+        formatWorker(
+          doc.id,
+          doc.data()
+        )
+      )
+
+      .filter(worker =>
+
+        worker.firebaseUid.length > 0
+      );
+  }
+
+  const budget = {
+    remaining: MAX_ALERT_RECORDS
+  };
+
+  const alerts:
+    Record<string, unknown>[] = [];
+
+  for (const worker of workers) {
+
+    const workerAlerts =
+      await loadWorkerAlerts(
+
+        db,
+
+        worker,
+
+        fromDate,
+
+        toDate,
+
+        budget
+      );
+
+    alerts.push(...workerAlerts);
+  }
+
+  alerts.sort(
+
+    (a, b) =>
+
+      Date.parse(String(b.startedAt)) -
+
+      Date.parse(String(a.startedAt))
+  );
+
+  const currentAlerts =
+    alerts.filter(
+      alert => alert.isCurrent === true
+    );
+
+  const historicalAlerts =
+    alerts.filter(
+      alert => alert.isCurrent !== true
+    );
+
+  return {
+
+    ok: true,
+
+    workerId:
+      workerId || null,
+
+    fromDate:
+      fromDate || null,
+
+    toDate:
+      toDate || null,
+
+    totalAlerts:
+      alerts.length,
+
+    activeAlertCount:
+      currentAlerts.length,
+
+    alerts,
+
+    currentAlerts,
+
+    historicalAlerts
   };
 }
