@@ -19,7 +19,10 @@ import {
 import {
   requireManager,
   registerWorker,
-  listWorkers
+  listWorkers,
+  updateWorker,
+  deactivateWorker,
+  reactivateWorker
 } from './managerRoutes';
 
 import {
@@ -28,7 +31,9 @@ import {
   getWorkerAssignment,
   getWorkerLive,
   getWorkerHistory,
-  getWorkerAlerts
+  getWorkerAlerts,
+  getManagerAlerts,
+  getManagerWorkerHistory
 } from './workerRoutes';
 
 import {
@@ -36,7 +41,8 @@ import {
   listWatches,
   createAssignment,
   listAssignments,
-  endAssignment
+  endAssignment,
+  rotateWatchCredential
 } from './watchRoutes';
 
 import {
@@ -129,6 +135,7 @@ async function readJsonBody(
       parsed === null ||
       Array.isArray(parsed)
     ) {
+
       throw new Error('Invalid request body');
     }
 
@@ -165,7 +172,7 @@ function sendJson(
       'Content-Type, Authorization, x-device-id, x-device-token',
 
     'Access-Control-Allow-Methods':
-      'GET, POST, OPTIONS',
+      'GET, POST, PATCH, OPTIONS',
 
     'Cache-Control': 'no-store',
 
@@ -180,7 +187,7 @@ function sendJson(
 }
 
 // ========================================
-// SAFE ERROR CODE EXTRACTION
+// SECURE ERROR CODE EXTRACTION
 // ========================================
 
 function getSafeErrorCode(
@@ -235,23 +242,16 @@ function sendApiError(
   if (err instanceof HandlerError) {
 
     sendJson(res, err.statusCode, {
-
       ok: false,
 
       error: {
-
         status: err.errorCode,
-
         message: err.message
       }
     });
 
     return;
   }
-
-  // Log diagnostic codes only.
-  // Never log passwords, tokens,
-  // service account keys or request bodies.
 
   const safeCode =
     getSafeErrorCode(err);
@@ -263,30 +263,20 @@ function sendApiError(
       : 'Unknown';
 
   console.error(
-
     'Backend operation failed:',
-
     operation,
-
     'Error code:',
-
     safeCode,
-
     'Error type:',
-
     errorType
   );
-
-  // Return a generic error to the browser.
 
   sendJson(res, 500, {
 
     ok: false,
 
     error: {
-
       status: 'internal',
-
       message: 'Internal server error.'
     }
   });
@@ -379,9 +369,7 @@ async function getPublicLiveData():
   }
 
   const assignmentRef = db
-
     .collection('assignments')
-
     .doc(assignmentId);
 
   const assignmentSnapshot =
@@ -400,8 +388,7 @@ async function getPublicLiveData():
     );
   }
 
-  // Private worker readings must not
-  // be returned by the public endpoint.
+  // Never expose private worker measurements.
 
   if (
     typeof assignment.workerId === 'string' &&
@@ -414,11 +401,8 @@ async function getPublicLiveData():
   }
 
   const snapshot = await assignmentRef
-
     .collection('live')
-
     .doc('current')
-
     .get();
 
   const data = snapshot.data();
@@ -426,11 +410,8 @@ async function getPublicLiveData():
   if (!data) {
 
     return {
-
       ok: true,
-
       status: 'waiting',
-
       reading: null
     };
   }
@@ -603,9 +584,6 @@ const server = http.createServer(
       return;
     }
 
-    // Fixed operation names are used
-    // for diagnostic logging.
-
     let operation =
       req.method ?? 'unknown';
 
@@ -646,7 +624,7 @@ const server = http.createServer(
       }
 
       // ==================================
-      // EXISTING PUBLIC LIVE API
+      // PUBLIC LIVE API
       // ==================================
 
       if (
@@ -708,6 +686,232 @@ const server = http.createServer(
 
           manager
         });
+
+        return;
+      }
+
+      // ==================================
+      // MANAGER INDIVIDUAL WORKER ROUTES
+      // ==================================
+
+      const workerMatch = path.match(
+        /^\/api\/manager\/workers\/([A-Za-z0-9_-]{1,64})(?:\/(deactivate|reactivate|history))?$/
+      );
+
+      if (workerMatch) {
+
+        const workerId = workerMatch[1];
+
+        const action = workerMatch[2];
+
+        // EDIT WORKER PROFILE
+
+        if (
+          method === 'PATCH' &&
+          !action
+        ) {
+
+          operation =
+            'PATCH /api/manager/workers/:workerId';
+
+          await requireManager(
+            auth,
+            authorization
+          );
+
+          const body =
+            await readJsonBody(req);
+
+          const result = await updateWorker(
+
+            db,
+
+            auth,
+
+            authorization,
+
+            workerId,
+
+            body
+          );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // DEACTIVATE WORKER
+
+        if (
+          method === 'POST' &&
+          action === 'deactivate'
+        ) {
+
+          operation =
+            'POST /api/manager/workers/:workerId/deactivate';
+
+          const result =
+            await deactivateWorker(
+
+              db,
+
+              auth,
+
+              authorization,
+
+              workerId
+            );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // REACTIVATE WORKER
+
+        if (
+          method === 'POST' &&
+          action === 'reactivate'
+        ) {
+
+          operation =
+            'POST /api/manager/workers/:workerId/reactivate';
+
+          const result =
+            await reactivateWorker(
+
+              db,
+
+              auth,
+
+              authorization,
+
+              workerId
+            );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+
+        // MANAGER DETAILED WORKER HISTORY
+
+        if (
+          method === 'GET' &&
+          action === 'history'
+        ) {
+
+          operation =
+            'GET /api/manager/workers/:workerId/history';
+
+          const fromDate =
+            url.searchParams.get('fromDate') ??
+            url.searchParams.get('from') ??
+            '';
+
+          const toDate =
+            url.searchParams.get('toDate') ??
+            url.searchParams.get('to') ??
+            '';
+
+          const result =
+            await getManagerWorkerHistory(
+
+              db,
+
+              auth,
+
+              authorization,
+
+              workerId,
+
+              fromDate,
+
+              toDate
+            );
+
+          sendJson(res, 200, result);
+
+          return;
+        }
+      }
+
+      // ==================================
+      // MANAGER COMPANY-WIDE ALERTS
+      // ==================================
+
+      if (
+        method === 'GET' &&
+        path === '/api/manager/alerts'
+      ) {
+
+        operation = 'GET /api/manager/alerts';
+
+        const input = {
+
+          workerId:
+            url.searchParams.get('workerId') ??
+            '',
+
+          fromDate:
+            url.searchParams.get('fromDate') ??
+            url.searchParams.get('from') ??
+            '',
+
+          toDate:
+            url.searchParams.get('toDate') ??
+            url.searchParams.get('to') ??
+            ''
+        };
+
+        const result = await getManagerAlerts(
+
+          db,
+
+          auth,
+
+          authorization,
+
+          input
+        );
+
+        sendJson(res, 200, result);
+
+        return;
+      }
+
+      // ==================================
+      // ROTATE WATCH UPLOAD CREDENTIAL
+      // ==================================
+
+      const rotateMatch = path.match(
+        /^\/api\/manager\/watches\/([A-Za-z0-9_-]{1,64})\/rotate-credential$/
+      );
+
+      if (
+        method === 'POST' &&
+        rotateMatch
+      ) {
+
+        operation =
+          'POST /api/manager/watches/:watchId/rotate-credential';
+
+        const watchId =
+          rotateMatch[1];
+
+        const result =
+          await rotateWatchCredential(
+
+            db,
+
+            auth,
+
+            authorization,
+
+            watchId
+          );
+
+        sendJson(res, 200, result);
 
         return;
       }
@@ -858,7 +1062,7 @@ const server = http.createServer(
       }
 
       // ==================================
-      // MANAGER: ASSIGN WATCH
+      // MANAGER: CREATE ASSIGNMENT
       // ==================================
 
       if (
@@ -895,7 +1099,7 @@ const server = http.createServer(
       }
 
       // ==================================
-      // MANAGER: END WATCH ASSIGNMENT
+      // MANAGER: END ASSIGNMENT
       // ==================================
 
       const endAssignmentMatch = path.match(
@@ -1129,19 +1333,13 @@ const server = http.createServer(
         operation = 'GET /api/worker/history';
 
         const fromDate =
-
           url.searchParams.get('fromDate') ??
-
           url.searchParams.get('from') ??
-
           '';
 
         const toDate =
-
           url.searchParams.get('toDate') ??
-
           url.searchParams.get('to') ??
-
           '';
 
         const result = await getWorkerHistory(
@@ -1163,7 +1361,7 @@ const server = http.createServer(
       }
 
       // ==================================
-      // WORKER ALERTS
+      // WORKER PERSONAL ALERTS
       // ==================================
 
       if (
@@ -1218,7 +1416,7 @@ const server = http.createServer(
       }
 
       // ==================================
-      // PHYSICAL WATCH DATA INGESTION
+      // PHYSICAL WATCH MEASUREMENT INGESTION
       // ==================================
 
       if (
@@ -1413,7 +1611,7 @@ const server = http.createServer(
 );
 
 // ========================================
-// START SERVER
+// START BACKEND SERVER
 // ========================================
 
 const PORT = Number(
